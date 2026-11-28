@@ -92,20 +92,35 @@ else
     curl -fSL "https://github.com/espeak-ng/espeak-ng/releases/download/1.52/espeak-ng-1.52.tar.gz" \
       -o "$TMP2/espeak.tar.gz" || true
     tar xzf "$TMP2/espeak.tar.gz" -C "$TMP2" 2>/dev/null || true
-    if [ -d "$TMP2/espeak-ng-1.52/espeak-ng-data" ]; then
-      mkdir -p "$ESPEAK_DIR"
-      cp -a "$TMP2/espeak-ng-1.52/espeak-ng-data/." "$ESPEAK_DIR/"
-    fi
+    for d in "$TMP2"/espeak-ng-*/espeak-ng-data; do
+      if [ -f "$d/phontab" ]; then
+        rm -rf "$ESPEAK_DIR"
+        mkdir -p "$ESPEAK_DIR"
+        cp -a "$d/." "$ESPEAK_DIR/"
+        break
+      fi
+    done
   else
-    SRC="$(find "$TMP2/x" -type d -name 'espeak-ng-data' | head -1)"
+    # The Debian package has two directories called espeak-ng-data: the
+    # real one under /usr/lib/<triplet>, and a documentation directory
+    # under /usr/share/doc. Only the first has the phoneme tables, so
+    # pick the one that actually contains phontab.
+    SRC=""
+    while IFS= read -r d; do
+      if [ -f "$d/phontab" ]; then
+        SRC="$d"
+        break
+      fi
+    done < <(find "$TMP2/x" -type d -name 'espeak-ng-data')
     if [ -n "$SRC" ]; then
+      rm -rf "$ESPEAK_DIR"
       mkdir -p "$ESPEAK_DIR"
       cp -a "$SRC/." "$ESPEAK_DIR/"
     fi
   fi
   rm -rf "$TMP2"
   if [ -f "$ESPEAK_DIR/phontab" ]; then
-    echo "==> installed espeak-ng data: $ESPEAK_DIR"
+    echo "==> installed espeak-ng data: $ESPEAK_DIR ($(find "$ESPEAK_DIR" -type f | wc -l) files)"
   else
     echo "!! espeak-ng data could not be installed; Piper will fail to" >&2
     echo "!! synthesise until espeak-ng is installed on the system." >&2

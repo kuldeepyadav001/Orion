@@ -1585,6 +1585,124 @@ pub fn locate_binaries_dir() -> Option<std::path::PathBuf> {
     None
 }
 
+/// Where the bundled sidecar libraries live in an installed application.
+///
+/// The bundler installs `llama-server` in `/usr/bin` and the shared
+/// libraries it needs in `/usr/lib/<Product>/binaries`. The sidecar's
+/// RPATH is `$ORIGIN`, so it looks in `/usr/bin` and does not find them:
+/// the engine dies with "libllama.so: cannot open shared object file".
+///
+/// The resource directory is where they actually are, so the spawned
+/// sidecar is pointed at it.
+///
+/// `resource_dir()` alone is not sufficient: Tauri resolves it from the
+/// *Cargo package* name (`orion`) while the Debian bundle installs into
+/// `/usr/lib/<productName>` (`Orion`). On a case-sensitive filesystem the
+/// canonicalisation inside Tauri therefore fails and it falls back to
+/// `/usr/lib/orion`, which does not exist. Probe every plausible installed
+/// location instead of trusting a single path.
+pub fn bundled_libraries_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    use tauri::Manager;
+
+    let resource_dir = app.path().resource_dir().ok();
+    let product_name = app.config().product_name.clone().unwrap_or_default();
+    let package_name = app.package_info().name.clone();
+    let exe = std::env::current_exe().ok();
+
+    bundled_libraries_candidates(exe, resource_dir, &product_name, &package_name)
+        .into_iter()
+        .find(|c| c.is_dir())
+}
+
+/// Build the ordered list of directories that may hold the bundled sidecar
+/// libraries, most specific first.
+///
+/// Kept separate from [`bundled_libraries_dir`] so the installed-layout
+/// resolution can be unit tested without a running Tauri application.
+pub fn bundled_libraries_candidates(
+    exe: Option<std::path::PathBuf>,
+    resource_dir: Option<std::path::PathBuf>,
+    product_name: &str,
+    package_name: &str,
+) -> Vec<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+
+    // Tauri's own resolution (works for AppImage and for a case-matching deb).
+    if let Some(dir) = resource_dir {
+        candidates.push(dir.join("binaries"));
+    }
+
+    // Installed layout: <prefix>/bin/<Product>/binaries next to the executable.
+    if let Some(exe_dir) = exe.as_ref().and_then(|e| e.parent()) {
+        candidates.push(exe_dir.join("binaries"));
+        if let Some(prefix) = exe_dir.parent() {
+            let lib_dir = prefix.join("lib");
+            // Product name first (`Orion`), then the Cargo package name
+            // (`orion`) — Tauri itself only ever tries the latter.
+            if !product_name.is_empty() {
+                candidates.push(lib_dir.join(product_name).join("binaries"));
+            }
+            if !package_name.is_empty() && package_name != product_name {
+                candidates.push(lib_dir.join(package_name).join("binaries"));
+            }
+            // Last resort: any sibling directory that owns a `binaries`
+            // folder, preferring one whose name matches the product.
+            if let Ok(entries) = std::fs::read_dir(&lib_dir) {
+                let mut names: Vec<std::path::PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.join("binaries").is_dir())
+                    .collect();
+                names.sort_by_key(|p| {
+                    let matches = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.eq_ignore_ascii_case(product_name))
+                        .unwrap_or(false);
+                    // `false` sorts before `true`; invert so matches come first.
+                    std::cmp::Reverse(matches)
+                });
+                candidates.extend(names.into_iter().map(|p| p.join("binaries")));
+            }
+        }
+    }
+
+    candidates
+}
+
+/// The directory a `llama-server` sidecar has to run in so that llama.cpp
+/// can find its CPU backend.
+///
+/// ggml does not link the CPU backend into `libggml.so`. It loads it at
+/// run time by scanning `"./"` and the directory of `/proc/self/exe` for
+/// `libggml-cpu-*.so` (`ggml_backend_load_best` in
+/// ggml/src/ggml-backend-reg.cpp). The Debian bundle installs the
+/// sidecar in `/usr/bin` and the backend libraries in
+/// `/usr/lib/<Product>/binaries`, so neither location matches: the
+/// server registers no CPU device and aborts with
+/// `GGML_ASSERT(device) failed` before it serves a single token.
+///
+/// Running the sidecar from the directory that holds the libraries
+/// resolves it, because the `"./"` entry of the search list then matches
+/// `libggml-cpu-<variant>.so`.
+///
+/// Windows resolves its DLLs through the executable's own directory
+/// rather than the working directory, so the working directory is left
+/// alone there.
+pub fn sidecar_working_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    if !cfg!(windows) {
+        if let Some(dir) = bundled_libraries_dir(app) {
+            return Some(dir);
+        }
+        if let Some(dir) = locate_binaries_dir() {
+            return Some(dir);
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+}
+
 /// Automatically mirror dynamic shared libraries (.dll on Windows, .so on Linux, .dylib on macOS)
 /// from the binaries source directory to the running executable's directory.
 ///
@@ -2400,12 +2518,22 @@ async fn start_engine(
     let mut search_paths = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(target_dir) = exe.parent() {
-            sidecar = sidecar.current_dir(target_dir);
             search_paths.push(target_dir.to_string_lossy().to_string());
         }
     }
     if let Some(bin_dir) = locate_binaries_dir() {
         search_paths.push(bin_dir.to_string_lossy().to_string());
+    }
+    // In an installed application the libraries are in the resource
+    // directory, not next to the sidecar.
+    if let Some(bundled) = bundled_libraries_dir(&app) {
+        search_paths.push(bundled.to_string_lossy().to_string());
+    }
+    // llama.cpp finds its CPU backend relative to the working directory and
+    // the executable's own directory, neither of which is where the Debian
+    // bundle keeps the backend libraries. See `sidecar_working_dir`.
+    if let Some(work_dir) = sidecar_working_dir(&app) {
+        sidecar = sidecar.current_dir(work_dir);
     }
     if !search_paths.is_empty() {
         let key = if cfg!(windows) {
@@ -2940,4 +3068,77 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod bundling_tests {
+    use super::bundled_libraries_candidates;
+    use std::path::PathBuf;
+
+    #[test]
+    fn deb_install_probes_product_name_directory() {
+        // Tauri resolves resource_dir() from the Cargo package name ("orion")
+        // but the Debian bundle installs into /usr/lib/Orion. The product-name
+        // candidate must be present or the engine can never find libllama.so.
+        let candidates = bundled_libraries_candidates(
+            Some(PathBuf::from("/usr/bin/orion")),
+            Some(PathBuf::from("/usr/lib/orion")),
+            "Orion",
+            "orion",
+        );
+        assert!(
+            candidates.contains(&PathBuf::from("/usr/lib/Orion/binaries")),
+            "product-name directory missing from candidates: {:?}",
+            candidates
+        );
+    }
+
+    #[test]
+    fn deb_install_probes_package_name_directory() {
+        let candidates = bundled_libraries_candidates(
+            Some(PathBuf::from("/usr/bin/orion")),
+            None,
+            "Orion",
+            "orion",
+        );
+        assert!(candidates.contains(&PathBuf::from("/usr/lib/orion/binaries")));
+    }
+
+    #[test]
+    fn resource_dir_candidate_is_consulted_first() {
+        let candidates = bundled_libraries_candidates(
+            Some(PathBuf::from("/usr/bin/orion")),
+            Some(PathBuf::from("/tmp/.mount_Orion/usr/lib/orion")),
+            "Orion",
+            "orion",
+        );
+        assert_eq!(
+            candidates.first().cloned(),
+            Some(PathBuf::from("/tmp/.mount_Orion/usr/lib/orion/binaries"))
+        );
+    }
+
+    #[test]
+    fn dev_layout_probes_binaries_next_to_executable() {
+        let candidates = bundled_libraries_candidates(
+            Some(PathBuf::from("/home/user/Orion/src-tauri/target/debug/orion")),
+            None,
+            "Orion",
+            "orion",
+        );
+        assert!(candidates.contains(&PathBuf::from(
+            "/home/user/Orion/src-tauri/target/debug/binaries"
+        )));
+    }
+
+    #[test]
+    fn missing_executable_yields_only_resource_dir_candidate() {
+        let candidates = bundled_libraries_candidates(
+            None,
+            Some(PathBuf::from("/usr/lib/orion")),
+            "Orion",
+            "orion",
+        );
+        assert_eq!(candidates, vec![PathBuf::from("/usr/lib/orion/binaries")]);
+    }
 }

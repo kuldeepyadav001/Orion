@@ -296,18 +296,39 @@ pub async fn start_embedder(
     // works and /v1/chat/completions does not. Two threads is plenty: chunks
     // are short and the chat model needs the remaining cores far more.
     let mut sidecar = sidecar;
+    let mut search_paths: Vec<String> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(target_dir) = exe.parent() {
-            sidecar = sidecar.current_dir(target_dir);
-            let key = if cfg!(windows) {
-                "PATH"
-            } else {
-                "LD_LIBRARY_PATH"
-            };
-            let sep = if cfg!(windows) { ";" } else { ":" };
-            let existing = std::env::var(key).unwrap_or_default();
-            sidecar = sidecar.env(key, format!("{}{}{}", target_dir.display(), sep, existing));
+            search_paths.push(target_dir.to_string_lossy().to_string());
         }
+    }
+    // In an installed application the shared libraries are in the
+    // resource directory, not next to the sidecar. Without this the
+    // embedder dies with "libllama.so: cannot open shared object file".
+    if let Some(bundled) = crate::bundled_libraries_dir(&app) {
+        search_paths.push(bundled.to_string_lossy().to_string());
+    }
+    // llama.cpp finds its CPU backend relative to the working directory
+    // and the executable's own directory, neither of which is where the
+    // Debian bundle keeps the backend libraries.
+    if let Some(work_dir) = crate::sidecar_working_dir(&app) {
+        sidecar = sidecar.current_dir(work_dir);
+    }
+    if !search_paths.is_empty() {
+        let key = if cfg!(windows) {
+            "PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let existing = std::env::var(key).unwrap_or_default();
+        let joined = search_paths.join(sep);
+        let new_val = if existing.is_empty() {
+            joined
+        } else {
+            format!("{joined}{sep}{existing}")
+        };
+        sidecar = sidecar.env(key, new_val);
     }
 
     let spawned = sidecar

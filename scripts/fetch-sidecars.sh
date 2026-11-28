@@ -26,6 +26,22 @@ DEST="$ORION_BUILD_ROOT/sidecars"
 LINK="$ROOT/src-tauri/binaries"
 mkdir -p "$DEST"
 
+# The target triple comes from rustc. If the toolchain is not on the PATH
+# yet -- the usual case right after scripts/bootstrap-env.sh, which
+# installs it without exporting PATH to the calling shell -- put it there
+# ourselves rather than failing with "rustc: command not found".
+if ! command -v rustc >/dev/null 2>&1; then
+  if [ -f "$ROOT/scripts/rust-env.sh" ]; then
+    # shellcheck disable=SC1091
+    . "$ROOT/scripts/rust-env.sh" >/dev/null 2>&1 || true
+  fi
+fi
+if ! command -v rustc >/dev/null 2>&1; then
+  echo "rustc not found: install the Rust toolchain first" >&2
+  echo "  (scripts/bootstrap-env.sh, or https://rustup.rs)" >&2
+  exit 1
+fi
+
 TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
 echo "==> target triple: $TRIPLE"
 
@@ -79,6 +95,42 @@ fi
 
 cp "$BIN" "$DEST/llama-server-${TRIPLE}${EXT}"
 chmod +x "$DEST/llama-server-${TRIPLE}${EXT}"
+
+# Point the sidecar's RUNPATH at the directory the installer puts the
+# shared libraries in.
+#
+# The upstream binary carries the build machine's RUNPATH
+# (/home/runner/work/llama.cpp/llama.cpp/build/bin), which exists nowhere
+# on a user's machine. Both Linux installers put the sidecar in
+# <prefix>/bin and the libraries in <prefix>/lib/Orion/binaries, so
+# $ORIGIN/../lib/Orion/binaries resolves in the Debian package and in
+# the AppImage alike.
+#
+# Without this the sidecar only finds its libraries because Orion sets
+# LD_LIBRARY_PATH for it, and the AppImage bundler cannot even resolve
+# them: linuxdeploy inspects the binary with ldd, fails with
+# "Could not find dependency: libllama.so" and aborts the build.
+if [ -z "${EXT}" ]; then
+  if command -v patchelf > /dev/null 2>&1; then
+    patchelf --set-rpath '$ORIGIN/../lib/Orion/binaries' "$DEST/llama-server-${TRIPLE}" \
+      && echo "==> sidecar RUNPATH set to \$ORIGIN/../lib/Orion/binaries"
+
+    # The llama.cpp shared libraries carry the build machine's RUNPATH
+    # (/home/runner/work/llama.cpp/llama.cpp/build/bin) as well, so they
+    # cannot find each other once they are installed. Point them at their
+    # own directory: they are always deployed side by side.
+    PATCHED=0
+    while IFS= read -r lib; do
+      if readelf -d "$lib" 2>/dev/null | grep -q 'runner/work/llama.cpp'; then
+        patchelf --set-rpath '$ORIGIN' "$lib" && PATCHED=$((PATCHED + 1))
+      fi
+    done < <(find "$DEST" -maxdepth 1 -type f -name '*.so*')
+    echo "==> patched RUNPATH on $PATCHED shared libraries to \$ORIGIN"
+  else
+    echo "    Notice: patchelf not found; the sidecar RUNPATH was left unchanged." >&2
+    echo "    Install patchelf so the packaged sidecar can find its libraries." >&2
+  fi
+fi
 
 # Shared libraries (ggml, llama, etc.) must sit alongside the binary.
 #

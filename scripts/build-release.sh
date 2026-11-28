@@ -13,6 +13,19 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# The Rust toolchain and the GUI libraries live outside the repository in
+# this environment. If they are not on the PATH already, put them there.
+# shellcheck disable=SC1091
+[ -f "$ROOT/scripts/rust-env.sh" ] && . "$ROOT/scripts/rust-env.sh" || true
+# shellcheck disable=SC1091
+[ -f "$ROOT/scripts/sysroot-env.sh" ] && . "$ROOT/scripts/sysroot-env.sh" || true
+
+# Tauri's Linux bundler looks for the appindicator library that provides
+# the tray icon. Debian ships Ayatana, not the old libappindicator3, so
+# without this the bundle step aborts with "Can't detect any appindicator
+# library".
+export TAURI_LINUX_AYATANA_APPINDICATOR=1
+
 echo "============================================="
 echo "   Orion Release Build Pipeline (M6)        "
 echo "============================================="
@@ -34,7 +47,12 @@ fi
 
 # 3. Compile release bundle
 echo "==> [3/4] Compiling release binaries via Tauri..."
-if command -v cargo-tauri &> /dev/null; then
+if [ "$(uname -s)" = "Linux" ] && [ -x "$ROOT/scripts/build-linux-bundle.sh" ]; then
+  # The Linux bundles need two extra steps that tauri.conf.json cannot
+  # express: the Debian dependency rewrite and a host-only pkg-config
+  # environment for the AppImage. See scripts/build-linux-bundle.sh.
+  ./scripts/build-linux-bundle.sh
+elif command -v cargo-tauri &> /dev/null; then
   cargo tauri build
 elif command -v npx &> /dev/null; then
   npx @tauri-apps/cli build

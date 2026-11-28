@@ -97,6 +97,17 @@ ROOT_PACKAGES=(
   libxres-dev
   libxtst-dev
   libwayland-dev
+  # The tray icon. Tauri's Linux bundler refuses to build without an
+  # appindicator library -- it panics with "Can't detect any appindicator
+  # library" -- and Debian dropped libappindicator3 in favour of
+  # Ayatana, so the dev packages have to be present in the sysroot and
+  # the bundler has to be told which one to look for.
+  libayatana-appindicator3-dev
+  libayatana-appindicator3-1
+  libayatana-indicator3-dev
+  libayatana-ido3-dev
+  libdbusmenu-glib-dev
+  libdbusmenu-glib4
 )
 
 # Pool-path form, retained for the fallback path when apt-get is absent.

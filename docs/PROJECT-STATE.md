@@ -154,7 +154,7 @@ permission boundaries.
 | **M3** | Desktop HUD and presence | ✅ VERIFIED | Global `Ctrl+Shift+0` daemon (`Win+O` fallback), instant tray overlay, 4-state window toggle logic, file drag-and-drop intake, single-instance process lock. |
 | **M4** | Voice duplex loop | ✅ VERIFIED | `whisper-cli` edge STT with Silero VAD, 96 KB pre-roll ring buffer, multi-format `cpal` capture, hands-free conversational auto-send, Piper neural TTS + Web Speech fallback, 8-minute RAM watchdog. |
 | **M5** | Capability broker | ✅ VERIFIED | 4-tier permission matrix (T0 read-only, T1 propose/draft, T2 gated action, T3 privileged), two-domain isolation (`Domain::Trusted` vs `Domain::Untrusted`), symlink jail (`RESOLVE_BENEATH`), immutable SQLite WAL audit log and undo journal. |
-| **M6** | Auto-installer and personas | ✅ VERIFIED | Windows NSIS packaging, streaming background assets, sequential model distribution, 2-mode segmented switcher (General vs Selected Specialist), zero dual-model RAM bloat. |
+| **M6** | Auto-installer and personas | ✅ VERIFIED | Windows NSIS packaging, streaming background assets, sequential model distribution, 2-mode segmented switcher (General vs Selected Specialist), zero dual-model RAM bloat. **Linux bundles installed and launched end-to-end on Debian 13** — `.deb` and `.AppImage` both start the GUI, the tray icon and the inference engine (§8.18). |
 | **M7** | Sovereign email assistant | 🚀 COMPLETED | Offline IMAP/SMTP triage, multi-vector sanitisation (zero-width chars, bidi overrides, hidden CSS), adversarial prompt-injection quarantine, real IMAP over TLS, Rule R-5 compliance (strictly no auto-send). |
 | **M8** | Sandboxed browser | 🚀 COMPLETED | Zero-vision accessibility (AX) tree automation, dedicated profile isolation (`~/.orion/browser_profile`), two-domain quarantine, 2–5 KB text context vs 1.4 MB screenshots, broker T2 navigation and audit trail. |
 | **M9** | OS UI automation | 🚀 COMPLETED | Win32 UIA / AT-SPI desktop control, direct native execution for File Explorer / Calculator / system apps without prompt bleed, accessibility tree driver, undo journal integration. |
@@ -753,6 +753,16 @@ tickets → `complete_onboarding` writes the flag and enters the main chat.
 `src-tauri/target/release/bundle/` outputs: `nsis/Orion_0.1.0_x64-setup.exe`,
 `msi/Orion_0.1.0_x64_en-US.msi`, plus `.deb` and `.AppImage` on Linux.
 
+On Linux the release script delegates to `scripts/build-linux-bundle.sh`,
+because two steps cannot be expressed in `tauri.conf.json`: the Debian
+dependency metadata has to be rewritten after bundling (dpkg does not resolve
+`libgtk-3-0` through the `Provides:` virtual that Debian 13's `libgtk-3-0t64`
+carries), and the AppImage has to be bundled with a host-only pkg-config
+environment so linuxdeploy deploys the host's GTK instead of the
+cross-compilation sysroot's. Both bundles were installed and run, not merely
+built: the window comes up, the tray icon is created and the inference engine
+reaches `Ready` — see §8.18.
+
 **ChatGPT-style interactivity.** Syntax-highlighted code blocks with language
 labels and one-click copy buttons (`CodeBlock.jsx`), a live streaming caret, a
 message action bar (copy, speak, retry/regenerate) and dynamic persona-tailored
@@ -940,8 +950,8 @@ milestones:
 | Category | Gate requirement | Status | Command |
 |---|---|---|---|
 | **Compilation and linting** | Oxlint 0 warnings / Vite clean build | **PASSED** | `npm run lint` · `npm run build` |
-| **Automated logic suite** | 54/54 unit assertions green | **PASSED** | `node scripts/test-suite.mjs` |
-| **Rust unit suite** | 580/580 unit tests green | **PASSED** | `cargo test --lib` |
+| **Automated logic suite** | 80/80 unit assertions green | **PASSED** | `node scripts/test-suite.mjs` |
+| **Rust unit suite** | 585/585 unit tests green | **PASSED** | `cargo test --lib` |
 | **Rust static analysis** | Clippy clean under `-D warnings` | **PASSED** | `cargo clippy --all-targets -- -D warnings` |
 | **Release build** | Rust release binary links and runs on the sysroot | **PASSED** | `cargo build --release --bin orion` |
 | **Live embedding model** | bge-small-en-v1.5 served by llama-server, 384 dims | **PASSED** | `scripts/run-eval.sh` |
@@ -960,6 +970,9 @@ milestones:
 | **Codebase size** | 27,431 LOC Rust (54 files), 8,595 LOC JS (19 files), 521 `#[test]` fns / 543 cases | **PASSED** | repository survey |
 | **Prompt budget** | the prompt always fits the 4,096-token window | **PASSED** | `cargo test --lib prompt::` — 11 tests |
 | **IPC contract** | every command the frontend invokes exists, and every argument matches | **PASSED** | `node scripts/check-ipc.mjs` — 59 commands, 19 events |
+| **Desktop bundle, Debian** | `.deb` installs on Debian 13, application starts, engine reaches `Ready` | **PASSED** | `scripts/build-linux-bundle.sh` — 38,073,612 B, `install ok installed`, 588.7 ms cold start (§8.18) |
+| **Desktop bundle, AppImage** | `.AppImage` builds and starts with its sidecar and voice assets | **PASSED** | 137,284,088 B, window + engine `Ready` from inside the mount (§8.18) |
+| **Packaging preconditions** | icons are 8-bit, both targets ship the voice assets, the sidecar RUNPATH is rewritten, the Debian metadata declares release-independent alternatives | **PASSED** | `node scripts/test-suite.mjs` — 25 packaging assertions |
 
 **Toolchain.** `source scripts/rust-env.sh` then `source scripts/sysroot-env.sh`
 before any cargo command in `src-tauri`. `scripts/bootstrap-env.sh` restores the
@@ -1018,6 +1031,10 @@ whole build environment (cargo registry, sysroot, sidecars, fonts).
 | M6.1 | Two-mode segmented switcher | Click the persona toggle | Exactly **General** and **Selected Specialist** | Never four confusing modes |
 | M6.2 | Sequential dynamic swap | Switch persona and send a prompt | General unloads, specialist loads, peak ≤ 2.0 GiB | Zero dual-model RAM bloat |
 | M6.3 | Specialist onboarding | Select "Software Developer" in the wizard | Downloads general + developer model only | Setup completes successfully |
+| M6.4 | Debian package installs | `dpkg -i Orion_0.1.0_amd64.deb` | `install ok installed` | No dependency errors on Debian 12 and 13 |
+| M6.5 | Installed application starts | Launch `/usr/bin/orion` | Window 980x720, tray icon created | Cold start under the 1,000 ms gate |
+| M6.6 | Packaged sidecar runs | Query the installed app | `llama-server` serves tokens | Engine reaches `Ready` |
+| M6.7 | AppImage builds and runs | `./Orion_0.1.0_amd64.AppImage` | Window and engine come up | Same behaviour as the `.deb` |
 
 ### M7 — sovereign email
 
@@ -1993,6 +2010,146 @@ emitted. It found this and nothing else — the rest of the 59 commands
 and 19 events line up. It now runs as part of `scripts/test-suite.mjs`,
 so the contract is checked on every run.
 
+### 8.18 M6 — the desktop bundle could not be installed, and could not start
+
+**Found by:** actually installing the package on a Debian 13 machine and
+running it, instead of trusting that the bundler produced a file.
+
+**Symptom.** Four separate failures, each hiding the next.
+
+**1. The package would not install.** `dpkg -i` refused it:
+
+```
+orion depends on libgtk-3-0; however:
+ Package libgtk-3-0 is not installed.
+```
+
+**Cause.** tauri-bundler hardcodes `libgtk-3-0` in the Debian
+`Depends:` field. Debian 13 (trixie) renamed the time_t transition
+packages, so the real package is now `libgtk-3-0t64`; the old name
+survives only as a `Provides:` virtual. apt honours `Provides:` when it
+resolves dependencies, dpkg does not. The same applies to `libasound2`,
+which the executable links directly and which neither `libgtk-3-0` nor
+`libwebkit2gtk-4.1-0` is guaranteed to pull in.
+
+**Fix.** `scripts/fixup-deb-depends.sh` rewrites the field to
+alternatives that resolve on every supported release:
+
+```
+Depends: libayatana-appindicator3-1, libwebkit2gtk-4.1-0,
+         libgtk-3-0t64 | libgtk-3-0, libasound2t64 | libasound2
+```
+
+The script runs as part of `scripts/build-linux-bundle.sh`, which
+`scripts/build-release.sh` calls on Linux.
+
+**2. The application aborted during startup.** The tray icon could not
+be encoded:
+
+```
+error while building Orion: Tray(PngEncodingError(Parameter(
+  ParameterError { inner: ImageBufferSize { expected: 4096, actual: 8192 } })))
+```
+
+**Cause.** The icon PNGs were 16-bit RGBA. Tauri's icon decoder
+(`CachedIcon::new_png`) keeps 16-bit samples but records the 8-bit
+dimensions, so the RGBA buffer was twice the size the encoder expects.
+This had never been seen before because the container had no display
+server: every run died at "Failed to initialize gtk backend" first.
+
+**Fix.** All four icons are converted to 8-bit RGBA, and the test suite
+now asserts it. A 16-bit icon is a start-up crash, so the assertion
+belongs in the permanent gate rather than in a note.
+
+**3. The inference engine aborted as soon as it started.**
+
+```
+GGML_ASSERT(device) failed
+  ggml_backend_dev_init
+  llama_model::load_tensors
+```
+
+**Cause.** ggml does not link the CPU backend into `libggml.so`. It
+loads it at run time by scanning `"./"` and the directory of
+`/proc/self/exe` for `libggml-cpu-*.so` (`ggml_backend_load_best` in
+ggml/src/ggml-backend-reg.cpp). The installers put the sidecar in
+`<prefix>/bin` and the libraries in `<prefix>/lib/Orion/binaries`, so
+neither location matched, no CPU device was registered, and the server
+died before serving a token.
+
+**Fix.** Two changes, both needed:
+
+- `scripts/fetch-sidecars.sh` rewrites the sidecar's RUNPATH from the
+  upstream build machine's path (`/home/runner/work/llama.cpp/...`) to
+  `$ORIGIN/../lib/Orion/binaries`, and rewrites the llama.cpp shared
+  libraries to `$ORIGIN` so they find each other. This is correct for
+  the Debian package and the AppImage alike, and it removes the
+  dependence on the application setting `LD_LIBRARY_PATH` at all.
+- `sidecar_working_dir()` in `src-tauri/src/lib.rs` runs the sidecar
+  from the directory that holds the libraries, which satisfies the
+  `"./"` entry of ggml's search list.
+
+**4. The AppImage could not be built at all.** `failed to run
+linuxdeploy`, with four separate causes behind it:
+
+| Cause | Fix |
+|---|---|
+| `libfuse.so.2` missing, so linuxdeploy (an AppImage) cannot start | install `libfuse2t64` |
+| `patchelf` missing, so the gstreamer plugin aborts | install `patchelf` |
+| The build sets `PKG_CONFIG_SYSROOT_DIR`, so pkg-config rewrote every prefix with the sysroot root and the GTK plugin looked for the GTK modules inside the sysroot | bundle the AppImage in a separate step with a host-only pkg-config environment |
+| `libllama.so` is not a system library, so linuxdeploy's `ldd`-based dependency scan failed with "Could not find dependency: libllama.so" | the RUNPATH rewrite above; linuxdeploy now resolves the library inside the AppDir |
+
+**Also fixed while in there.**
+
+- The package shipped `orion_bench` as the desktop application. The
+  Cargo manifest had no `default-run`, so the bundler picked the first
+  binary in the crate. `default-run = "orion"` fixes it, and the
+  desktop entry now reads `Exec=orion`.
+- The bundler ignored `bundle.resources` on Linux: the voice assets
+  were simply not in the package. The per-target `bundle.linux.deb.files`
+  and `bundle.linux.appimage.files` maps are what actually ship them.
+- `scripts/fetch-tts.sh` was extracting Debian's documentation directory
+  instead of the espeak-ng data directory that contains `phontab`, so
+  Piper shipped without its phoneme tables. All 513 files are installed
+  now, `phontab` included.
+- The installed sidecar could not find `libllama.so`, `libggml.so` or
+  `libggml-base.so`: the bundler puts them in `/usr/lib/Orion/binaries`
+  while the sidecar's RPATH is `$ORIGIN` (`/usr/bin`). The application
+  resolved the resource directory with Tauri's `resource_dir()`, which
+  is built from the *Cargo package* name (`orion`) and not from the
+  product name (`Orion`) the installer uses, so it never found the
+  directory at all. `bundled_libraries_candidates()` now probes the
+  product-name directory, the package-name directory and every sibling
+  directory that owns a `binaries` folder.
+
+**Verification.** The packages were installed and run, not merely
+built:
+
+| Check | Result |
+|---|---|
+| `dpkg -i Orion_0.1.0_amd64.deb` | `install ok installed` |
+| `apt install ./Orion_0.1.0_amd64.deb` | 254 packages resolved, `Setting up orion` |
+| Desktop entry | `Exec=orion`, `StartupWMClass=orion`, `Icon=orion` |
+| Installed sidecar resources | `piper`, `whisper-cli`, 513 espeak-ng data files |
+| Sidecar RUNPATH in the package | `$ORIGIN/../lib/Orion/binaries` |
+| `llama-server` from the installed package | starts, reports `version: 4585` |
+| Application window | `0x20000e "Orion": ("orion" "Orion") 980x720+0+0` |
+| Tray icon | two `tray-icon tray app orion-tray` windows created |
+| Cold start | 588.7 ms against a 1,000 ms gate — PASS |
+| Inference engine | `engine status changed state=Ready detail=Model loaded` |
+| Sidecar process | `/usr/bin/llama-server --model ... --ctx-size 4096` |
+| Chat completion through the packaged sidecar | 24 completion tokens returned |
+| AppImage | 137,284,088 bytes, window created, engine reached `Ready` from inside `/tmp/.mount_Orion_*/usr/bin/llama-server` |
+| Installed-package screenshot | onboarding screen renders ("Welcome to Orion") |
+
+**Regression gates added.** `scripts/test-suite.mjs` grew a
+"Desktop Packaging Preconditions" suite that asserts the icons are
+8-bit RGBA, that both Linux targets ship the voice assets, that the
+runtime resolves the resource directory by product name, that the
+sidecar RUNPATH is rewritten at fetch time and that the Debian fixup
+declares the release-independent alternatives. The Rust suite gained
+five unit tests over `bundled_libraries_candidates`.
+
 ---
 
 ## 9. ARCHITECTURE DECISIONS
@@ -2199,20 +2356,24 @@ document.
   Qwen2.5-0.5B Q4_K_M and 11.9 tok/s for Qwen2.5-1.5B Q4_K_M on a 2-core
   host. **Automatic step-down** — dropping to a smaller model when the
   measured rate is too low — is still not implemented.
-- **Runtime GUI verification.** No display server, so the window, tray and
-  hotkey have never been seen. The application now compiles and links
-  against the real sysroot (debug and release) and the Tauri glue compiles
-  for the first time, but it has still never been run.
+- ~~**Runtime GUI verification.** No display server, so the window, tray and
+  hotkey have never been seen.~~ **Closed.** The container now runs Xvfb, and
+  the installed `.deb` and the `.AppImage` were both launched: the window
+  (980x720), the tray icon and the cold-start budget were measured, and the
+  inference engine was driven to `Ready` through the packaged sidecar
+  (§8.18). What is still unverified is the **global hotkey** on a real
+  desktop session: under Xvfb there is no session bus, so the hotkey
+  registration could not be exercised.
 - **`nvidia-smi` GPU detection** — no GPU to test against.
 
 ### From M2
 
-- **The application has never been *run*.** The release binary builds and
-  links against the 739-package sysroot, and `cargo test --lib` exercises
-  every module including `presence::tauri_glue.rs` — which had never been
-  compiled before this cycle — but there is no display server, so the window,
-  the tray icon and the global hotkey have never been seen. The two desktop
-  phases of the cold-start budget are consequently still unmeasured here.
+- ~~**The application has never been *run*.**~~ **Closed.** The installed
+  Debian package and the AppImage were launched under Xvfb; the window, the
+  tray icon and the cold-start budget were measured and the engine was driven
+  to `Ready` through the packaged sidecar (§8.18). The global hotkey still
+  cannot be exercised here: there is no session bus in the container, so the
+  hotkey registration falls through to its fallback candidate.
 - **The retrieval corpus is synthetic.** §7.6 measures the scan against
   generated documents of realistic size and shape, not against a real
   user's library. The scaling is linear and the constant is now small, so
@@ -2284,6 +2445,21 @@ document.
 - The build environment in this workspace was reset by a snapshot, so the Rust
   toolchain under `/usr/local/orion-build` must be restored with
   `scripts/bootstrap-env.sh` before `cargo` will run.
+- **The Linux bundlers need host packages that the cross-compilation sysroot
+  does not provide**: `libfuse2t64` (linuxdeploy is an AppImage and cannot
+  start without FUSE), `patchelf` (the gstreamer plugin and the RPATH
+  rewrite), `libgtk-3-dev` and `libayatana-appindicator3-dev` (the pkg-config
+  files the GTK plugin and the Tauri tray detection read).
+  `scripts/build-linux-bundle.sh` checks for them and prints the install
+  command when one is missing.
+- **The `.deb` and `.AppImage` were verified on Debian 13 only.** The
+  dependency metadata uses alternatives (`libgtk-3-0t64 | libgtk-3-0`) so it
+  resolves on bookworm as well, but the package has not been installed on
+  Debian 12.
+- **The Windows installer has not been rebuilt since these changes.** The
+  Linux-specific fixes (RUNPATH rewrite, Debian metadata) do not touch it,
+  but the icon change — 16-bit to 8-bit RGBA — does, and the Windows bundle
+  should be rebuilt and re-verified on a Windows machine.
 - **Clippy is not installed in the restored toolchain**, so the clippy gate in
   §5 was last run against the previous toolchain. The compiler's own
   warnings are clean (`cargo build` emits none), but the clippy gate should

@@ -1,6 +1,11 @@
 [package]
 name = "orion"
 version = "0.1.0"
+# The package has four binaries: the application, a benchmark and two
+# evaluators. Without this, `cargo run` and the Tauri bundler pick one of
+# them by name, and the .deb shipped `orion_bench` as the desktop
+# application -- the installer launched a command-line benchmark.
+default-run = "orion"
 description = "A private, offline-first personal AI"
 authors = ["kuldeepyadav001"]
 license = "Apache-2.0"

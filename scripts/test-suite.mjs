@@ -401,7 +401,128 @@ async function runTests() {
   assert(lastWhitespaceBoundary("Hello world.", 11) === 6, "ASCII whitespace boundary is unchanged");
 
   // ------------------------------------------------------------
-  // THE IPC CONTRACT
+  // SUITE 8: DESKTOP PACKAGING PRECONDITIONS
+  // ------------------------------------------------------------
+  // The Linux bundle could not start at all: the tray icon encoder
+  // rejected the embedded window icon with
+  //   PngEncodingError(ImageBufferSize { expected: 4096, actual: 8192 })
+  // because the PNG icons were 16-bit RGBA. Tauri's icon decoder keeps
+  // 16-bit samples but records the 8-bit dimensions, so the RGBA buffer
+  // was twice the size the encoder expected.
+  //
+  // The failure only appears when the GUI actually initialises, which is
+  // why it survived a long time: the container had no display server, so
+  // every run died at "Failed to initialize gtk backend" first.
+  console.log("\n▶ SUITE 8: Desktop Packaging Preconditions (Bundle Startability)");
+
+  function pngHeader(file) {
+    const buf = readFileSync(file);
+    const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    if (!buf.subarray(0, 8).equals(signature)) return null;
+    return {
+      width: buf.readUInt32BE(16),
+      height: buf.readUInt32BE(20),
+      bitDepth: buf[24],
+      colorType: buf[25],
+    };
+  }
+
+  const iconDir = resolve(root, "src-tauri/icons");
+  const iconFiles = ["32x32.png", "128x128.png", "128x128@2x.png", "icon.png"];
+  for (const name of iconFiles) {
+    const file = resolve(iconDir, name);
+    if (!existsSync(file)) {
+      assert(false, `Icon ${name} exists`, "missing");
+      continue;
+    }
+    const header = pngHeader(file);
+    assert(
+      header !== null && header.bitDepth === 8,
+      `Icon ${name} is an 8-bit PNG (Tauri decodes 16-bit icons into a mismatched buffer)`,
+      header ? `bit depth ${header.bitDepth}` : "not a PNG"
+    );
+    assert(
+      header !== null && header.colorType === 6,
+      `Icon ${name} is RGBA (colour type 6)`,
+      header ? `colour type ${header.colorType}` : "not a PNG"
+    );
+    assert(
+      header !== null && header.width === header.height,
+      `Icon ${name} is square`,
+      header ? `${header.width}x${header.height}` : "not a PNG"
+    );
+  }
+
+  // The Debian bundle must ship the sidecar resources, not just the
+  // application binary: `llama-server` is useless without its shared
+  // libraries and the voice stack needs Piper, Whisper and the espeak-ng
+  // phoneme tables.
+  const tauriConf = JSON.parse(readFileSync(resolve(root, "src-tauri/tauri.conf.json"), "utf-8"));
+  const debFiles = tauriConf.bundle?.linux?.deb?.files ?? {};
+  const appImageFiles = tauriConf.bundle?.linux?.appimage?.files ?? {};
+  for (const required of ["piper", "whisper-cli", "espeak-ng-data"]) {
+    const mapped = Object.entries(debFiles).some(
+      ([dest, src]) => dest.endsWith(`/${required}`) && String(src).includes(required)
+    );
+    assert(mapped, `Debian bundle ships ${required}`, JSON.stringify(debFiles));
+    const mappedAppImage = Object.entries(appImageFiles).some(
+      ([dest, src]) => dest.endsWith(`/${required}`) && String(src).includes(required)
+    );
+    assert(mappedAppImage, `AppImage bundle ships ${required}`, JSON.stringify(appImageFiles));
+  }
+  assert(
+    Array.isArray(tauriConf.bundle?.externalBin) &&
+      tauriConf.bundle.externalBin.some((b) => b.includes("llama-server")),
+    "Debian bundle ships the llama-server sidecar"
+  );
+
+  // The installed sidecar cannot find its own libraries: the bundler puts
+  // them in /usr/lib/<Product>/binaries while the sidecar's RPATH is
+  // $ORIGIN (/usr/bin). The application must therefore resolve the
+  // resource directory at runtime -- see bundled_libraries_candidates in
+  // src-tauri/src/lib.rs, which is covered by the Rust unit tests.
+  const libRs = readFileSync(resolve(root, "src-tauri/src/lib.rs"), "utf-8");
+  assert(
+    /product_name/.test(libRs) && /lib_dir\.join\(/.test(libRs),
+    "Runtime resolves the installed resource directory by product name (not only the Cargo package name)"
+  );
+
+  // The sidecar must be able to find its own shared libraries without
+  // the application having to set LD_LIBRARY_PATH. The upstream binary
+  // carries the build machine's RUNPATH
+  // (/home/runner/work/llama.cpp/llama.cpp/build/bin), which exists
+  // nowhere on a user's machine, and the installers put the sidecar in
+  // <prefix>/bin while the libraries live in <prefix>/lib/Orion/binaries.
+  // scripts/fetch-sidecars.sh therefore rewrites the RUNPATH to
+  // $ORIGIN/../lib/Orion/binaries.
+  const fetchSidecars = readFileSync(resolve(root, "scripts/fetch-sidecars.sh"), "utf-8");
+  assert(
+    /\$ORIGIN\/\.\.\/lib\/Orion\/binaries/.test(fetchSidecars),
+    "The sidecar RUNPATH is rewritten to $ORIGIN/../lib/Orion/binaries at fetch time"
+  );
+
+  // The Debian dependency metadata has to be rewritten after bundling:
+  // tauri-bundler hardcodes libgtk-3-0, which Debian 13 renamed to
+  // libgtk-3-0t64, and dpkg does not resolve the old name through the
+  // `Provides:` virtual.
+  const fixup = resolve(root, "scripts/fixup-deb-depends.sh");
+  assert(existsSync(fixup), "The Debian dependency fixup script exists");
+  const fixupText = readFileSync(fixup, "utf-8");
+  assert(
+    /libgtk-3-0t64 \| libgtk-3-0/.test(fixupText) &&
+      /libasound2t64 \| libasound2/.test(fixupText),
+    "The Debian fixup declares release-independent GTK and ALSA alternatives"
+  );
+  const linuxBundle = resolve(root, "scripts/build-linux-bundle.sh");
+  assert(existsSync(linuxBundle), "The Linux bundle script exists");
+  const linuxBundleText = readFileSync(linuxBundle, "utf-8");
+  assert(
+    /fixup-deb-depends\.sh/.test(linuxBundleText) &&
+      /PKG_CONFIG_SYSROOT_DIR/.test(linuxBundleText),
+    "The Linux bundle script rewrites the Debian metadata and bundles the AppImage without the sysroot"
+  );
+
+  // The IPC contract
   // ------------------------------------------------------------
   // The application has never been run -- there is no display server --
   // so a Tauri command invoked with the wrong argument name fails at
