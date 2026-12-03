@@ -7,34 +7,37 @@ What exists today is source code that you build yourself, and it gives you a
 chat window talking to a local model. Most of the headline features are not in
 this build — see [What you will and will not get](#what-you-will-and-will-not-get).
 
-**Build the `feat/m3-system-presence` branch.** Not `main`, which is the older
-M0 skeleton. The branches are deliberately independent and have *not* been
-merged, so no single branch has everything. M3 has the most complete app.
+**Build `main`.** Every milestone M0 through M10 has been merged into it, so
+there is no longer a choice of branch to make. The old `feat/*` branches are
+kept for history but are superseded.
 
 ---
 
 ## What you will and will not get
 
-Building `feat/m3-system-presence` gives you:
+Building `main` gives you:
 
 | Works | Notes |
 |---|---|
 | Chat with a local model | Streaming, fully offline once the model is downloaded |
 | Chat history | Stored in SQLite on your machine |
 | Tray icon | Left click toggles the window |
-| Global hotkey | `Win+O` (`Ctrl+Shift+O` etc. as fallbacks) |
-| File drop | Files are **assessed and reported**, but not yet indexed |
+| Global hotkey | `Win+O` (`Ctrl+Shift+O` etc. as fallbacks) — registered, but never exercised on a real desktop session |
+| File drop | Documents are extracted, indexed and retrievable |
 | Single instance | Launching twice focuses the existing window |
+| Voice in and out | Optional; needs the extra sidecars and models (Step 5b) |
+| Hardware-aware model picking | Picks a tier that fits your RAM and GPU |
+| Capability broker | Tools are gated by tier, with an audit log and undo |
 
 **Not in this build:**
 
-- **Document Q&A.** The PDF/DOCX/XLSX pipeline is finished and tested, but it
-  lives on `feat/m2-documents-rag` and has *not* been merged into M3. Dropping
-  a PDF will tell you it was accepted and then do nothing with it. Merging M2
-  and M3 is a real integration job — they both rewrote `lib.rs` — and it is
-  not done.
-- **Hardware-aware model picking** — that is M1, also unmerged.
-- **Voice** (M4), **OS control** (M5), **installer / single file** (M10).
+- **A signed, single-file installer.** The stock Tauri bundler produces a
+  `.deb` and an `.AppImage` on Linux and `.msi`/`.exe` on Windows, but nothing
+  is signed and no checksums are published.
+- **macOS support.** Windows and Linux first; macOS lands after v1.
+- **The global hotkey on a real desktop session.** It registers under a
+  virtual display, but a virtual display has no session bus, so the
+  registration itself has never been exercised on a real session.
 
 So: this is worth running to see whether the core feels right, and to catch
 things I cannot catch without a desktop. It is not a preview of the finished
@@ -49,9 +52,10 @@ model, 1 GB toolchains) and a working internet connection for the build. The
 app itself runs offline afterwards.
 
 **Nothing here has ever been run on a real desktop.** It compiles, it passes
-220 tests, clippy is clean — but no window has ever opened, the tray icon has
-never rendered, and `Win+O` has never been pressed, because the machine I
-build on has no display. You are the first person to actually run it. Expect
+613 Rust tests and 107 JS assertions, clippy and the dependency audit are
+clean — but the window and tray icon have only ever been seen under a virtual
+display, and `Win+O` has never been pressed, because the machine I build on
+has no display session. You are the first person to actually run it. Expect
 problems, and see [When it breaks](#when-it-breaks).
 
 ---
@@ -106,8 +110,8 @@ it the app still runs but the tray is missing.
 ### Check it worked
 
 ```bash
-rustc --version    # expect 1.77 or newer
-node --version     # expect v18 or newer
+rustc --version    # expect 1.100.1 — rust-toolchain.toml pins it
+node --version     # expect v20 or newer
 git --version
 ```
 
@@ -118,14 +122,13 @@ git --version
 ```bash
 git clone https://github.com/kuldeepyadav001/Orion.git
 cd Orion
-git checkout feat/m3-system-presence
 ```
 
-Confirm you are on the right branch:
+`main` is the branch to build. Confirm you have it:
 
 ```bash
-git branch --show-current      # must print feat/m3-system-presence
-git log --oneline -1           # b91457f or later
+git branch --show-current      # must print main
+git log --oneline -1
 ```
 
 ---
@@ -290,8 +293,9 @@ node scripts/bench-model.mjs ~/.local/share/orion/models/qwen2.5-0.5b-instruct-q
 On Windows the model path is `%APPDATA%\orion\models\`.
 
 **The IPC contract** — the frontend and the backend have to agree on
-every command name, argument name and event name. The application has
-never been run here, so nothing else checks that:
+every command name, argument name and event name. The application cannot
+be run headlessly, so this checker is what stops the two sides drifting
+apart:
 
 ```bash
 node scripts/check-ipc.mjs
@@ -348,8 +352,8 @@ If the button is greyed out, hover it: the tooltip says what is missing.
 3. Press `Win+O` (Linux/Windows) or `Cmd+O` (macOS) from another app.
 4. Click the tray icon.
 5. Right-click the tray icon → the menu, and **Quit Orion** to actually exit.
-6. Drag a PDF onto the window — expect "Adding 1 file" and then nothing
-   further. That is the known M2/M3 split, not a bug.
+6. Drag a PDF onto the window — it should be extracted, chunked and
+   indexed, and then answerable by asking about its contents.
 7. Drag a `.png` on — it should be refused by name and type.
 
 ---
@@ -367,7 +371,14 @@ Output lands in `src-tauri/target/release/bundle/`:
 - Linux → `.deb` and `.AppImage`
 
 This is **not** the single-file offline installer from the plan. It does not
-bundle the model, and it has never been tested. It is the stock Tauri bundler.
+bundle the model, and nothing is signed. It is the stock Tauri bundler, with
+a fixup script for the Debian metadata.
+
+The Linux outputs have been installed and launched end to end on Debian 13:
+the `.deb` installs, the window opens at 980x720, the tray icon is created,
+and the inference engine reaches `Ready` through the packaged sidecar. The
+Windows bundle has not been rebuilt since those fixes, so it should be
+treated as untested.
 
 ---
 
@@ -427,12 +438,17 @@ because the OS caches it.
 
 In rough priority order:
 
-1. **Does the window actually open**, and how long does it take from launch to
-   visible? The design budget is under one second, and that number has never
-   been measured on real hardware — it is arithmetic, not a benchmark.
-2. **Does the tray icon render**, and does left-click toggle correctly?
-3. **Does `Win+O` work from inside another application** — a browser, a game,
-   a full-screen editor?
+1. **Does `Win+O` work from inside another application** — a browser, a game,
+   a full-screen editor? This is the one thing a virtual display cannot
+   answer: there is no session bus there, so the hotkey registration has
+   never actually been exercised.
+2. **Does the window open on real hardware, and how long does it take from
+   launch to visible?** The design budget is under one second. The headless
+   phases measure 588.7 ms against that gate, but that is the database and
+   config, not the window appearing on a display.
+3. **Does the tray icon render**, and does left-click toggle correctly? Both
+   have been seen under a virtual display, but a real desktop's notification
+   area behaves differently.
 4. **Does closing to tray feel right or surprising?**
 5. Anything that crashes, hangs, or looks broken.
 

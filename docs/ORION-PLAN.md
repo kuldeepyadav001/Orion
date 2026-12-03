@@ -343,7 +343,10 @@ project).
 
 **Public release conditions:** LICENSE (Serina still has none — legally unusable), signed
 binaries, published hashes, security policy, **actions off by default with an explicit
-opt-in warning screen.**
+opt-in warning screen.** As of 2026-12-03 the LICENSE exists and `docs/SECURITY.md`
+documents the threat model; a *vulnerability reporting policy* — where a
+researcher should send a finding — is still missing, as are signed binaries,
+published hashes and the global action opt-in screen.
 
 ---
 

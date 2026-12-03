@@ -1,10 +1,10 @@
 # ORION — MASTER PROJECT STATE
 
 **Single source of truth for the state of the Orion build.**
-**Last updated:** 2026-10-30
+**Last updated:** 2026-12-03
 **Current state:** `M0–M10 COMPLETE & VERIFIED` — enterprise-hardened, air-gapped local AI workspace
 **Repo:** `https://github.com/kuldeepyadav001/Orion.git` (`main`)
-**Head at last update:** `f77ac5b`
+**Head at last update:** `d7345fe`
 
 > This file consolidates what used to be nine separate documents — `PROJECT-STATE.md`,
 > `M1-TESTING.md`, `M2-EVAL.md`, `M3-PRESENCE.md`, `M4-VOICE-FINDINGS.md`,
@@ -42,16 +42,17 @@
 | **Target hardware** | 8.0 GB physical RAM, 5.72 GB usable after iGPU reservation |
 | **Hard ceiling** | ≤ 2.0 GiB resident model RAM; ≤ 3B quantized (Q4_K_M); one model in RAM at a time |
 | **Milestones** | M0–M10 complete, M9 and M10 deployed and certified |
-| **Rust tests** | **580 passed / 0 failed** (`cargo test --lib`) |
-| **JS assertions** | **55 passed / 0 failed** (`node scripts/test-suite.mjs`) |
+| **Rust tests** | **613 passed / 0 failed** (`cargo test --all`) |
+| **JS assertions** | **107 passed / 0 failed** (`node scripts/test-suite.mjs`) |
 | **Lint** | 0 warnings, 0 errors (oxlint, 19 files) |
 | **Build** | Vite production bundle clean; Rust release binary builds (21 MB) |
+| **Dependency audit** | `cargo audit` exits 0 — no known vulnerabilities in any dependency |
 | **Retrieval quality** | **recall@8 0.674** over 459 chunks of real documentation against a live embedding model, against 0.488 for keyword search (§7.9). The 22-chunk gate suite is now saturated at 1.000 (§7.1) |
 | **Retrieval latency** | **13.0 ms** at 25,000 chunks, end to end (§7.6) |
 | **Model latency** | cold load **409 ms**, **31.6 tok/s** (Qwen2.5-0.5B Q4_K_M) on a 2-core host (§7.7) |
 | **Voice latency** | **331 ms** text → speech, **1,058 ms** speech → text, **1,389 ms** round trip, measured against the shipping binaries (§7.5) |
 | **Security posture** | Two-domain capability broker, 0.0% BIPIA attack success rate, zero egress |
-| **Codebase** | 27,431 LOC Rust across 54 files; 8,595 LOC JS across 19 files |
+| **Codebase** | 32,472 LOC Rust across 57 files; 8,860 LOC JS across 19 files |
 
 **Current phase:** all milestones are delivered and verified. The next work is
 post-M10 hardening, the Tier 2–5 deployment progression, and the Production
@@ -71,6 +72,15 @@ unable to speak at all on a machine without espeak-ng installed: the
 packaging script fetched Piper and its libraries but not the phoneme
 tables the library reads. Details in §7.1, §7.5, §7.6, §7.7, §8.10,
 §8.11, §8.12 and §8.14.
+
+**Then the CI gates were fixed.** The formatting and clippy gates had
+drifted red — 168 formatting hunks and 14 clippy findings — because CI ran
+on a floating `stable` toolchain and every new rustfmt and clippy release
+changed the verdict. The toolchain is now pinned, and `cargo audit` was
+failing on ten known vulnerabilities in crates that parse files a user hands
+Orion. Those are fixed: `zip`, `quick-xml`, `lopdf` and `rusqlite` all sit
+above their security floors now, and `Cargo.lock` is committed so the build a
+user receives is the build that was tested. `cargo audit` exits 0.
 
 ---
 
@@ -950,9 +960,12 @@ milestones:
 | Category | Gate requirement | Status | Command |
 |---|---|---|---|
 | **Compilation and linting** | Oxlint 0 warnings / Vite clean build | **PASSED** | `npm run lint` · `npm run build` |
-| **Automated logic suite** | 80/80 unit assertions green | **PASSED** | `node scripts/test-suite.mjs` |
-| **Rust unit suite** | 585/585 unit tests green | **PASSED** | `cargo test --lib` |
+| **Automated logic suite** | 107/107 unit assertions green | **PASSED** | `node scripts/test-suite.mjs` |
+| **Rust unit suite** | 613/613 unit tests green | **PASSED** | `cargo test --all` |
 | **Rust static analysis** | Clippy clean under `-D warnings` | **PASSED** | `cargo clippy --all-targets -- -D warnings` |
+| **Rust formatting** | `cargo fmt --check` clean | **PASSED** | `cargo fmt --all -- --check` |
+| **Dependency audit** | no known vulnerabilities in any dependency | **PASSED** | `cargo audit` — exits 0 |
+| **Lockfile freshness** | `Cargo.lock` matches `Cargo.toml` | **PASSED** | `cargo metadata --locked` |
 | **Release build** | Rust release binary links and runs on the sysroot | **PASSED** | `cargo build --release --bin orion` |
 | **Live embedding model** | bge-small-en-v1.5 served by llama-server, 384 dims | **PASSED** | `scripts/run-eval.sh` |
 | **Retrieval quality** | recall@4 ≥ 0.90 against a live model | **PASSED** | `scripts/run-eval.sh` — 1.000 (saturated; see §7.9 for the real corpus) |
@@ -967,12 +980,12 @@ milestones:
 | **Air-gap integrity** | 100% localhost `127.0.0.1` binding | **PASSED** | M10 egress verification |
 | **Native dependency closure** | 739 Debian packages, 10/10 pkg-config, 10/10 link libs, 0 dangling `.so` symlinks | **PASSED** | `scripts/setup-sysroot.sh` |
 | **Registry integrity** | Crate truncation detected by comparison against the `.crate` tarball | **PASSED** | `54b4f78` |
-| **Codebase size** | 27,431 LOC Rust (54 files), 8,595 LOC JS (19 files), 521 `#[test]` fns / 543 cases | **PASSED** | repository survey |
+| **Codebase size** | 32,472 LOC Rust (57 files), 8,860 LOC JS (19 files), 584 `#[test]` fns / 613 cases | **PASSED** | repository survey |
 | **Prompt budget** | the prompt always fits the 4,096-token window | **PASSED** | `cargo test --lib prompt::` — 11 tests |
-| **IPC contract** | every command the frontend invokes exists, and every argument matches | **PASSED** | `node scripts/check-ipc.mjs` — 59 commands, 19 events |
+| **IPC contract** | every command the frontend invokes exists, and every argument matches | **PASSED** | `node scripts/check-ipc.mjs` — 82 commands registered, 64 invoked by the frontend, 20 events emitted |
 | **Desktop bundle, Debian** | `.deb` installs on Debian 13, application starts, engine reaches `Ready` | **PASSED** | `scripts/build-linux-bundle.sh` — 38,073,612 B, `install ok installed`, 588.7 ms cold start (§8.18) |
 | **Desktop bundle, AppImage** | `.AppImage` builds and starts with its sidecar and voice assets | **PASSED** | 137,284,088 B, window + engine `Ready` from inside the mount (§8.18) |
-| **Packaging preconditions** | icons are 8-bit, both targets ship the voice assets, the sidecar RUNPATH is rewritten, the Debian metadata declares release-independent alternatives | **PASSED** | `node scripts/test-suite.mjs` — 25 packaging assertions |
+| **Packaging preconditions** | icons are 8-bit, both targets ship the voice assets, the sidecar RUNPATH is rewritten, the Debian metadata declares release-independent alternatives | **PASSED** | `node scripts/test-suite.mjs` — 26 packaging assertions |
 
 **Toolchain.** `source scripts/rust-env.sh` then `source scripts/sysroot-env.sh`
 before any cargo command in `src-tauri`. `scripts/bootstrap-env.sh` restores the
@@ -1792,13 +1805,13 @@ dense recall 0.962 → **1.000**, and the real corpus's production recall
 0.581 → **0.605**.
 
 **Why this is recorded at length.** The first defect was invisible to
-every test in the suite: 543 unit tests, a 30-question evaluation gate and
-a benchmark harness all passed while a document could lose its semantic
-index without a word in the log. It took a *second, larger* evaluation
-corpus — one that contained the kind of dense text the first did not — to
-surface it. The general lesson is the one the project keeps re-learning:
-a test suite that only exercises the shape of the input will not find the
-defect that lives in the shape of the data.
+every test in the suite: 543 unit tests (the count at the time), a
+30-question evaluation gate and a benchmark harness all passed while a
+document could lose its semantic index without a word in the log. It took a
+*second, larger* evaluation corpus — one that contained the kind of dense
+text the first did not — to surface it. The general lesson is the one the
+project keeps re-learning: a test suite that only exercises the shape of the
+input will not find the defect that lives in the shape of the data.
 
 ### 8.14 M4 — the speech synthesiser could not speak at all
 
@@ -2007,8 +2020,9 @@ invoked command must be registered, every argument must match a
 parameter in Tauri v2's camelCase convention, every required parameter
 must be supplied, and every event the frontend listens for must be
 emitted. It found this and nothing else — the rest of the 59 commands
-and 19 events line up. It now runs as part of `scripts/test-suite.mjs`,
-so the contract is checked on every run.
+and 19 events line up (those were the counts at the time of this finding;
+the checker now covers 82 commands and 20 events, see §5). It now runs as
+part of `scripts/test-suite.mjs`, so the contract is checked on every run.
 
 ### 8.18 M6 — the desktop bundle could not be installed, and could not start
 
@@ -2548,10 +2562,12 @@ document.
   Linux-specific fixes (RUNPATH rewrite, Debian metadata) do not touch it,
   but the icon change — 16-bit to 8-bit RGBA — does, and the Windows bundle
   should be rebuilt and re-verified on a Windows machine.
-- **Clippy is not installed in the restored toolchain**, so the clippy gate in
-  §5 was last run against the previous toolchain. The compiler's own
-  warnings are clean (`cargo build` emits none), but the clippy gate should
-  be re-run once the component is available.
+- ~~**Clippy is not installed in the restored toolchain**, so the clippy gate in
+  §5 was last run against the previous toolchain.~~ **Closed.** Clippy is
+  installed and the gate runs clean under `-D warnings` on the pinned
+  toolchain. The toolchain itself is now pinned in `rust-toolchain.toml`
+  rather than left on floating `stable`, so the clippy and format gates
+  cannot drift again without a deliberate change.
 
 ---
 
