@@ -24,8 +24,17 @@ export default function SystemPanel({ onClose, onPersonaChanged }) {
   const [audits, setAudits] = useState([]);
   const [showAudits, setShowAudits] = useState(false);
   const [securityPosture, setSecurityPosture] = useState(null);
+  const [stepdown, setStepdown] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+
+  const refreshStepdown = async () => {
+    try {
+      setStepdown(await invoke("stepdown_status"));
+    } catch {
+      /* the panel works without it */
+    }
+  };
 
   useEffect(() => {
     (async () => {
@@ -46,6 +55,7 @@ export default function SystemPanel({ onClose, onPersonaChanged }) {
         setPersonas(plist || []);
         setActivePersona(actP);
         if (secP) setSecurityPosture(secP);
+        refreshStepdown();
 
         // Load saved specialist preference from localStorage or active non-general persona
         const savedSpec = localStorage.getItem("orion_specialist_persona");
@@ -73,6 +83,59 @@ export default function SystemPanel({ onClose, onPersonaChanged }) {
       const next = await invoke("set_active_tier", { tier });
       setActive(next);
       setModels(await invoke("list_models"));
+      refreshStepdown();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleAutoStepdown = async (enabled) => {
+    setBusy(true);
+    try {
+      await invoke("set_auto_stepdown", { enabled });
+      await refreshStepdown();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resetTierSelection = async () => {
+    setBusy(true);
+    try {
+      const next = await invoke("reset_tier_selection");
+      setActive(next);
+      setModels(await invoke("list_models"));
+      await refreshStepdown();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const acceptStepdown = async () => {
+    setBusy(true);
+    try {
+      await invoke("accept_stepdown");
+      setActive(await invoke("active_tier"));
+      await refreshStepdown();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const dismissStepdown = async () => {
+    setBusy(true);
+    try {
+      await invoke("dismiss_stepdown");
+      setActive(await invoke("active_tier"));
+      await refreshStepdown();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -275,6 +338,116 @@ export default function SystemPanel({ onClose, onPersonaChanged }) {
                 ))}
               </ul>
             )}
+          </section>
+        )}
+
+        {stepdown && (
+          <section>
+            <div className="section-head-split">
+              <h3>Automatic Step-Down</h3>
+              <span className={`badge ${stepdown.auto_enabled ? "ready" : "unavailable"}`}>
+                {stepdown.auto_enabled ? "ACTIVE" : "PAUSED"}
+              </span>
+            </div>
+            <p className="muted">
+              Orion measures the real decode rate of every answer. If two answers in a row
+              come back slower than{" "}
+              <strong>{stepdown.min_tokens_per_second.toFixed(1)} tok/s</strong>, the model
+              is too heavy for this machine. Orion then asks whether to drop to a smaller
+              model, so the next reply is not a half-minute wait.
+            </p>
+
+            {stepdown.pending_offer && (
+              <div className="alert warn">
+                <strong>
+                  Measured {stepdown.pending_offer.tokens_per_second.toFixed(1)} tok/s —
+                  below the {stepdown.min_tokens_per_second.toFixed(1)} tok/s floor.
+                </strong>{" "}
+                {stepdown.pending_offer.reason} Step down from {stepdown.pending_offer.from}{" "}
+                to {stepdown.pending_offer.to}?
+                <div className="weights-download-box">
+                  <button
+                    type="button"
+                    className="btn-system-download"
+                    disabled={busy}
+                    onClick={acceptStepdown}
+                  >
+                    Step down to {stepdown.pending_offer.to}
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost small"
+                    disabled={busy}
+                    onClick={dismissStepdown}
+                  >
+                    Keep {stepdown.pending_offer.from}
+                  </button>
+                  <span className="download-subtext">
+                    Keeping the current model pins it: Orion will not ask again until you
+                    reset it.
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <dl className="kv">
+              <div>
+                <dt>Recommended</dt>
+                <dd>
+                  <span className="tier small">{stepdown.recommended_tier}</span>
+                </dd>
+              </div>
+              <div>
+                <dt>In use</dt>
+                <dd>
+                  <span className="tier small">{stepdown.effective_tier}</span>
+                  {stepdown.user_override && <span className="muted"> (you chose this)</span>}
+                </dd>
+              </div>
+              <div>
+                <dt>Last measured rate</dt>
+                <dd>
+                  {stepdown.last_rate
+                    ? `${stepdown.last_rate.tokens_per_second.toFixed(1)} tok/s over ${stepdown.last_rate.completion_tokens} tokens`
+                    : "No measurement yet"}
+                </dd>
+              </div>
+            </dl>
+
+            {stepdown.last_demotion && (
+              <div className="alert warn">
+                <strong>Stepped down from {stepdown.last_demotion.from} to{" "}
+                {stepdown.last_demotion.to}.</strong>{" "}
+                {stepdown.last_demotion.reason}
+              </div>
+            )}
+
+            <div className="weights-download-box">
+              <button
+                type="button"
+                className="btn-system-download"
+                disabled={busy}
+                onClick={() => toggleAutoStepdown(!stepdown.auto_enabled)}
+              >
+                {stepdown.auto_enabled
+                  ? "Pause automatic step-down"
+                  : "Step down without asking"}
+              </button>
+              <button
+                type="button"
+                className="ghost small"
+                disabled={busy}
+                onClick={resetTierSelection}
+              >
+                Reset to the recommended tier
+              </button>
+              <span className="download-subtext">
+                By default Orion asks before it changes the model. Turn on the unattended
+                mode and it steps down by itself and reports what it did. Choosing a tier
+                yourself always wins: Orion will not change it again on its own until you
+                reset it.
+              </span>
+            </div>
           </section>
         )}
 

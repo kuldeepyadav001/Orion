@@ -2352,10 +2352,20 @@ document.
   (§8.16). What it has *not* done is download several gigabytes over a
   real connection on a real machine, so the resume-and-retry behaviour
   under a flaky link is untested.
-- **Post-load tok/s benchmark** is now measured (§7.7): 31.6 tok/s for
+- ~~**Post-load tok/s benchmark** is now measured (§7.7): 31.6 tok/s for
   Qwen2.5-0.5B Q4_K_M and 11.9 tok/s for Qwen2.5-1.5B Q4_K_M on a 2-core
   host. **Automatic step-down** — dropping to a smaller model when the
-  measured rate is too low — is still not implemented.
+  measured rate is too low — is still not implemented.~~ **Closed.** The
+  rate is now measured for real after every answer, from the sidecar's
+  own decode timing or from a client-side fallback, and it feeds a
+  policy that follows §3.3 of the plan: below **3 tok/s**, Orion *offers*
+  to step down to the next smaller tier and does nothing until the user
+  answers. Accepting reloads the smaller model; declining pins the tier
+  the user kept. An unattended mode in the System Panel does the same
+  thing without asking. The one-resident-model rule and the
+  dedicated-role weights are respected: a candidate that resolves to the
+  file that is already loaded is refused, and a dedicated role model
+  never triggers a tier demotion.
 - ~~**Runtime GUI verification.** No display server, so the window, tray and
   hotkey have never been seen.~~ **Closed.** The container now runs Xvfb, and
   the installed `.deb` and the `.AppImage` were both launched: the window

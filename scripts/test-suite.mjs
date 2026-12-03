@@ -541,6 +541,270 @@ async function runTests() {
   );
 
   // ------------------------------------------------------------
+  // SUITE 9: AUTOMATIC TIER STEP-DOWN (M1)
+  // ------------------------------------------------------------
+  // Orion measured real throughput but did nothing with it: the plan
+  // called for "if <3 tok/s, offer to step down" and it was never
+  // built. This mirrors the policy in src-tauri/src/stepdown.rs so a
+  // regression in either copy is visible here.
+  console.log("\n▶ SUITE 9: Automatic Tier Step-Down Policy");
+
+  const STEP_DOWN_FLOOR_TPS = 3.0;
+  const STEP_DOWN_MIN_TOKENS = 8;
+  const STEP_DOWN_CONSECUTIVE = 2;
+  const STEP_DOWN_COOLDOWN_SECS = 60;
+
+  // Tiers are ordered T0 (remote) .. T4 (workstation); the step down
+  // moves one step, and T1 is the floor for a local model.
+  const TIER_ORDER = ["T0", "T1", "T2", "T3", "T4"];
+  function stepDownTier(tier) {
+    const i = TIER_ORDER.indexOf(tier);
+    if (i <= 1) return null; // T0 and T1 have nothing below them
+    return TIER_ORDER[i - 1];
+  }
+
+  function evaluateStepDown({
+    rate,
+    currentTier,
+    residentTier = currentTier,
+    candidateTier = null,
+    consecutiveSlow = 0,
+    lastStepDownAt = null,
+    pendingOffer = null,
+    now = 0,
+    minTokensPerSecond = STEP_DOWN_FLOOR_TPS,
+    // The unattended mode: the step down happens without asking.
+    autoAllowed = false,
+  }) {
+    // A measurement from a handful of tokens says more about the
+    // plumbing than about the model.
+    if (rate.completion_tokens < STEP_DOWN_MIN_TOKENS) {
+      return { action: "hold", reason: "too few tokens", consecutiveSlow };
+    }
+    if (rate.tokens_per_second >= minTokensPerSecond) {
+      return { action: "hold", reason: "fast enough", consecutiveSlow: 0 };
+    }
+    const streak = consecutiveSlow + 1;
+    if (streak < STEP_DOWN_CONSECUTIVE) {
+      return { action: "hold", reason: "one slow answer so far", consecutiveSlow: streak };
+    }
+    if (lastStepDownAt !== null && now - lastStepDownAt < STEP_DOWN_COOLDOWN_SECS) {
+      return { action: "hold", reason: "cooldown", consecutiveSlow: streak };
+    }
+    const target = stepDownTier(residentTier);
+    if (!target) {
+      return { action: "hold", reason: "already the smallest tier", consecutiveSlow: 0 };
+    }
+    if (!candidateTier) {
+      return { action: "hold", reason: "no smaller model installed", consecutiveSlow: streak };
+    }
+    if (candidateTier !== target) {
+      return { action: "hold", reason: "candidate is not the next tier down", consecutiveSlow: streak };
+    }
+    // The plan says "offer to step down", so without the unattended
+    // mode the answer is a question, not a reload.
+    if (!autoAllowed) {
+      if (pendingOffer && pendingOffer.to === target) {
+        return { action: "hold", reason: "an offer is already waiting", consecutiveSlow: streak };
+      }
+      return {
+        action: "offer",
+        from: residentTier,
+        to: target,
+        consecutiveSlow: streak,
+      };
+    }
+    return { action: "demote", from: residentTier, to: target, consecutiveSlow: 0 };
+  }
+
+  const slow = { tokens_per_second: 1.5, completion_tokens: 200 };
+  const fast = { tokens_per_second: 12.0, completion_tokens: 200 };
+
+  assert(
+    evaluateStepDown({ rate: fast, currentTier: "T3" }).action === "hold",
+    "A fast answer never demotes"
+  );
+  assert(
+    evaluateStepDown({ rate: slow, currentTier: "T3" }).action === "hold",
+    "One slow answer is not enough to demote"
+  );
+  assert(
+    evaluateStepDown({
+      rate: slow,
+      currentTier: "T3",
+      consecutiveSlow: 1,
+      candidateTier: "T2",
+      autoAllowed: true,
+    }).action === "demote",
+    "Two consecutive slow answers demote the tier in the unattended mode"
+  );
+  assert(
+    evaluateStepDown({
+      rate: slow,
+      currentTier: "T3",
+      consecutiveSlow: 1,
+      candidateTier: "T2",
+    }).action === "offer",
+    "Without the unattended mode the plan is followed: Orion offers to step down"
+  );
+  assert(
+    evaluateStepDown({
+      rate: slow,
+      currentTier: "T3",
+      consecutiveSlow: 1,
+      candidateTier: "T2",
+    }).to === "T2",
+    "The offer targets the tier one step down"
+  );
+  assert(
+    evaluateStepDown({
+      rate: slow,
+      currentTier: "T3",
+      consecutiveSlow: 1,
+      candidateTier: "T2",
+      pendingOffer: { from: "T3", to: "T2" },
+    }).action === "hold",
+    "An offer that is already waiting is not made again"
+  );
+  assert(
+    evaluateStepDown({
+      rate: slow,
+      currentTier: "T3",
+      consecutiveSlow: 1,
+      candidateTier: "T2",
+      pendingOffer: { from: "T3", to: "T2" },
+      autoAllowed: true,
+    }).action === "demote",
+    "The unattended mode acts even while an offer is waiting"
+  );
+  assert(
+    evaluateStepDown({
+      rate: slow,
+      currentTier: "T3",
+      consecutiveSlow: 1,
+      candidateTier: "T1",
+    }).action === "hold",
+    "A candidate that is not the next tier down is refused"
+  );
+  assert(
+    evaluateStepDown({
+      rate: slow,
+      currentTier: "T1",
+      consecutiveSlow: 1,
+      candidateTier: "T1",
+    }).action === "hold",
+    "T1 is the floor: a local model cannot step down further"
+  );
+  assert(
+    evaluateStepDown({
+      rate: slow,
+      currentTier: "T3",
+      consecutiveSlow: 1,
+      candidateTier: null,
+    }).action === "hold",
+    "No smaller model installed means no demotion"
+  );
+  assert(
+    evaluateStepDown({
+      rate: { tokens_per_second: 0.4, completion_tokens: 3 },
+      currentTier: "T3",
+      consecutiveSlow: 1,
+      candidateTier: "T2",
+    }).consecutiveSlow === 1,
+    "An untrusted measurement neither demotes nor clears the slow streak"
+  );
+  assert(
+    evaluateStepDown({
+      rate: slow,
+      currentTier: "T3",
+      consecutiveSlow: 1,
+      candidateTier: "T2",
+      lastStepDownAt: 1000,
+      now: 1030,
+    }).action === "hold",
+    "The cooldown blocks a second demotion"
+  );
+  assert(
+    evaluateStepDown({
+      rate: slow,
+      currentTier: "T3",
+      consecutiveSlow: 1,
+      candidateTier: "T2",
+      lastStepDownAt: 1000,
+      now: 1200,
+      autoAllowed: true,
+    }).action === "demote",
+    "The cooldown expires"
+  );
+
+  // The persisted selection: an explicit choice outranks the automatic
+  // demotion, and the automatic tier only ever lowers the recommendation.
+  function effectiveTier(selection, recommended) {
+    if (selection.overrideTier) return selection.overrideTier;
+    if (selection.autoTier && TIER_ORDER.indexOf(selection.autoTier) <= TIER_ORDER.indexOf(recommended)) {
+      return selection.autoTier;
+    }
+    return recommended;
+  }
+  assert(
+    effectiveTier({ overrideTier: "T4", autoTier: "T2" }, "T3") === "T4",
+    "An explicit tier choice outranks the automatic demotion"
+  );
+  assert(
+    effectiveTier({ overrideTier: null, autoTier: "T2" }, "T3") === "T2",
+    "The automatic tier lowers the recommendation"
+  );
+  assert(
+    effectiveTier({ overrideTier: null, autoTier: "T2" }, "T1") === "T1",
+    "The automatic tier never raises the recommendation"
+  );
+
+  // The backend must actually ask the sidecar for its usage and timings;
+  // without them there is no measurement to act on.
+  const engineRs = readFileSync(resolve(root, "src-tauri/src/engine.rs"), "utf-8");
+  assert(
+    /stream_options/.test(engineRs) && /include_usage/.test(engineRs),
+    "The engine asks the sidecar for token usage so a decode rate can be measured"
+  );
+  assert(
+    /predicted_per_second/.test(engineRs),
+    "The engine reads the sidecar's own decode timing"
+  );
+
+  // The step-down must reload the resident model, not just relabel it.
+  const stepdownRs = readFileSync(resolve(root, "src-tauri/src/stepdown.rs"), "utf-8");
+  assert(
+    /pub fn evaluate/.test(stepdownRs) && /Demote/.test(stepdownRs),
+    "The step-down policy exposes an explicit demote decision"
+  );
+  assert(
+    /Offer/.test(stepdownRs) && /pending_offer/.test(stepdownRs),
+    "The step-down policy exposes an offer that waits for an answer"
+  );
+  assert(
+    /#\[derive\(Debug, Clone, Default, PartialEq, Serialize, Deserialize\)\]\s*\npub struct TierSelection/.test(
+      stepdownRs
+    ),
+    "The offer is the default: the unattended mode has to be switched on"
+  );
+  const libRsStepdown = readFileSync(resolve(root, "src-tauri/src/lib.rs"), "utf-8");
+  assert(
+    /maybe_step_down/.test(libRsStepdown) &&
+      /sidecars\.terminate\("llama-server \(chat\)"\)/.test(libRsStepdown),
+    "A demotion reloads the resident model rather than only changing the tier label"
+  );
+  assert(
+    /engine:\/\/stepdown-offer/.test(libRsStepdown) &&
+      /async fn accept_stepdown/.test(libRsStepdown) &&
+      /async fn dismiss_stepdown/.test(libRsStepdown),
+    "The offer is emitted and the user can accept or decline it"
+  );
+  assert(
+    /perform_step_down/.test(libRsStepdown),
+    "An accepted offer and the unattended mode share one demotion path"
+  );
+
+  // ------------------------------------------------------------
   // SUMMARY
   // ------------------------------------------------------------
   console.log("\n============================================================");

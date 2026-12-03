@@ -105,6 +105,12 @@ Companions, all tiers: embeddings ~120 MB · Whisper STT 75–470 MB · Piper TT
 - Budget against **free** RAM, not total. An 8 GB machine with Chrome open has ~4 GB.
 - Leave ≥2 GB headroom for OS. Never recommend a model that will swap.
 - **Benchmark after first load** — measure real tok/s. If <3 tok/s, offer to step down.
+  *(Shipped: the rate is measured from the sidecar's own decode timing after every
+  answer, with a client-side fallback for sidecars that report none. Two consecutive
+  slow answers are needed before Orion offers — one slow answer is usually a cold page
+  cache, not a slow model. The offer is a question: nothing is reloaded until the user
+  answers, and declining pins the tier the user kept. An unattended mode in the System
+  Panel performs the same step down without asking, and reports what it did.)*
 - **Licence matters for redistribution:** Qwen (Apache 2.0), Phi (MIT), Mistral (Apache 2.0)
   are safe to bundle. **Gemma and Llama have custom terms — verify before shipping.**
 - Model registry is a **signed JSON manifest**, so new models ship without an app update.

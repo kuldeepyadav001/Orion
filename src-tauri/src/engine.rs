@@ -98,6 +98,40 @@ impl EngineConfig {
     }
 }
 
+/// Where a measured throughput number came from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RateSource {
+    /// The sidecar's own decode timing, reported on the final SSE frame.
+    ///
+    /// This is the most accurate figure available: it excludes prompt
+    /// evaluation, transport and queueing, so it measures the model.
+    Sidecar,
+    /// Measured client-side between the first and the last token.
+    ///
+    /// The fallback when the sidecar does not report timings. It includes
+    /// transport latency, so it is pessimistic — the safe direction for a
+    /// decision that demotes a model.
+    Client,
+}
+
+/// The measured decode throughput of one completed generation.
+///
+/// This is the input to the automatic step-down: a model that cannot keep
+/// up with the user's machine is replaced by a smaller one rather than
+/// making every answer take half a minute.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct GenerationRate {
+    /// Tokens the model produced.
+    pub completion_tokens: u32,
+    /// Wall-clock seconds the generation took, client side.
+    pub elapsed_secs: f64,
+    /// Tokens per second.
+    pub tokens_per_second: f64,
+    /// Where the figure came from.
+    pub source: RateSource,
+}
+
 pub struct Engine {
     config: RwLock<Option<EngineConfig>>,
     status: RwLock<EngineStatus>,
@@ -105,6 +139,15 @@ pub struct Engine {
     /// Set while a generation is in flight; dropping/flagging it stops the stream.
     cancel: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     last_activity: std::sync::atomic::AtomicI64,
+    /// The throughput of the most recent completed generation.
+    last_rate: RwLock<Option<GenerationRate>>,
+    /// True while a generation is streaming.
+    ///
+    /// The automatic step-down reloads the resident model, and doing that
+    /// underneath a running generation would kill the answer the user is
+    /// reading. This flag is what lets the reload stand down until the
+    /// engine is quiet.
+    generating: std::sync::atomic::AtomicBool,
 }
 
 impl Engine {
@@ -123,7 +166,19 @@ impl Engine {
                 .expect("failed to build http client"),
             cancel: Mutex::new(None),
             last_activity: std::sync::atomic::AtomicI64::new(chrono::Utc::now().timestamp()),
+            last_rate: RwLock::new(None),
+            generating: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The throughput of the most recent completed generation, if any.
+    pub async fn last_rate(&self) -> Option<GenerationRate> {
+        *self.last_rate.read().await
+    }
+
+    /// Whether a generation is currently streaming.
+    pub fn is_generating(&self) -> bool {
+        self.generating.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Record interaction activity to reset the 8-minute inactivity sleep watchdog.
@@ -252,13 +307,20 @@ impl Engine {
 
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         *self.cancel.lock().await = Some(flag.clone());
+        self.generating
+            .store(true, std::sync::atomic::Ordering::Relaxed);
 
+        // `include_usage` makes the sidecar report how many tokens the
+        // answer actually contained, and its own decode timings. Without
+        // it there is no way to tell how fast the machine is actually
+        // running the model, which is what the automatic step-down needs.
         let body = serde_json::json!({
             "messages": messages,
             "stream": true,
             "temperature": 0.7,
             "top_p": 0.9,
             "cache_prompt": true,
+            "stream_options": { "include_usage": true },
         });
 
         let resp = self
@@ -283,6 +345,23 @@ impl Engine {
         // SSE frames can split across chunk boundaries, so we accumulate and
         // only consume complete lines.
         let mut buf = String::new();
+        // Token accounting reported by the sidecar. Both are optional: an
+        // older llama-server build may send neither, and the fallback
+        // measurement below still works.
+        let mut completion_tokens: Option<u32> = None;
+        let mut sidecar_tps: Option<f64> = None;
+        // Fallback token count for a sidecar that does not report usage.
+        // llama.cpp sends one delta per token, so counting the deltas is
+        // an accurate-enough substitute.
+        let mut streamed_deltas: u32 = 0;
+        let started = std::time::Instant::now();
+        // The moment the first token arrived and the moment the last one
+        // did. The gap between them is the decode time, which is what the
+        // client-side fallback measures; the total request time also
+        // contains prompt evaluation and transport, and dividing by that
+        // would understate the decode rate.
+        let mut first_token_at: Option<std::time::Instant> = None;
+        let mut last_token_at: Option<std::time::Instant> = None;
 
         while let Some(chunk) = stream.next().await {
             if flag.load(std::sync::atomic::Ordering::Relaxed) {
@@ -314,12 +393,82 @@ impl Engine {
                     if !tok.is_empty() {
                         full.push_str(tok);
                         on_token(tok);
+                        streamed_deltas = streamed_deltas.saturating_add(1);
+                        let now = std::time::Instant::now();
+                        first_token_at.get_or_insert(now);
+                        last_token_at = Some(now);
+                    }
+                }
+                // The sidecar reports token counts on the final frame, and its
+                // decode timings either on that frame or on the last frame
+                // that carried content.
+                if let Some(n) = v["usage"]["completion_tokens"].as_u64() {
+                    completion_tokens = Some(n as u32);
+                }
+                if let Some(tps) = v["timings"]["predicted_per_second"].as_f64() {
+                    if tps.is_finite() && tps > 0.0 {
+                        sidecar_tps = Some(tps);
                     }
                 }
             }
         }
 
         *self.cancel.lock().await = None;
+        self.generating
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+
+        // Record how fast the machine actually managed this generation. The
+        // sidecar's own number is preferred because it excludes transport
+        // and queueing; the client-side division is the fallback and
+        // includes them, which makes it pessimistic — the safe direction
+        // for a decision that demotes a model.
+        let elapsed_secs = started.elapsed().as_secs_f64();
+        let decode_secs = match (first_token_at, last_token_at) {
+            (Some(first), Some(last)) => {
+                let d = last.duration_since(first).as_secs_f64();
+                if d > 0.0 {
+                    Some(d)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        let completion_tokens =
+            completion_tokens.or((streamed_deltas > 0).then_some(streamed_deltas));
+
+        let rate = match (completion_tokens, sidecar_tps, decode_secs) {
+            (Some(tokens), Some(tps), _) => Some(GenerationRate {
+                completion_tokens: tokens,
+                elapsed_secs,
+                tokens_per_second: tps,
+                source: RateSource::Sidecar,
+            }),
+            (Some(tokens), None, Some(decode)) => Some(GenerationRate {
+                completion_tokens: tokens,
+                elapsed_secs: decode,
+                tokens_per_second: tokens as f64 / decode,
+                source: RateSource::Client,
+            }),
+            (Some(tokens), None, None) if elapsed_secs > 0.0 => Some(GenerationRate {
+                completion_tokens: tokens,
+                elapsed_secs,
+                tokens_per_second: tokens as f64 / elapsed_secs,
+                source: RateSource::Client,
+            }),
+            _ => None,
+        };
+        if let Some(r) = rate {
+            tracing::info!(
+                tokens = r.completion_tokens,
+                tps = r.tokens_per_second,
+                source = ?r.source,
+                "generation rate measured"
+            );
+            *self.last_rate.write().await = Some(r);
+        }
+
         Ok(full)
     }
 }
@@ -468,5 +617,261 @@ mod tests {
         assert_ne!(EngineState::Idle, EngineState::Loading);
         assert_ne!(EngineState::Idle, EngineState::Ready);
         assert_ne!(EngineState::Idle, EngineState::Error);
+    }
+
+    /// Read an HTTP request head and body off a socket.
+    ///
+    /// The head and the body may arrive in one packet or in two, so the
+    /// head is separated from the body first and only the body length is
+    /// awaited afterwards. Comparing the whole buffer against the content
+    /// length would ask for bytes that had already arrived, and the read
+    /// would block forever while the client waits for a response.
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<(String, String)> {
+        use tokio::io::AsyncReadExt;
+
+        let mut raw = Vec::new();
+        let mut buf = vec![0u8; 8192];
+        let head_end = loop {
+            let n = socket.read(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+        let content_length = head
+            .lines()
+            .find_map(|l| {
+                let lower = l.to_ascii_lowercase();
+                if lower.starts_with("content-length:") {
+                    lower.split(':').nth(1)?.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        while raw.len() - head_end < content_length {
+            let more = socket.read(&mut buf).await.ok()?;
+            if more == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..more]);
+        }
+        let body = String::from_utf8_lossy(&raw[head_end..]).to_string();
+        Some((head, body))
+    }
+
+    /// Serve one SSE response and capture the request body.
+    ///
+    /// The automatic step-down depends on the sidecar's own token usage
+    /// and timings, so the parser has to read them out of the stream
+    /// rather than guess. This stands up a throwaway HTTP server that
+    /// replies with a realistic llama.cpp frame sequence and records what
+    /// the client asked for.
+    async fn mock_sse_server(
+        frames: Vec<&'static str>,
+        captured: Arc<std::sync::Mutex<String>>,
+    ) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            use tokio::io::AsyncWriteExt;
+
+            // A mock server that hangs would hang the whole suite, so the
+            // read is bounded.
+            let read = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                read_request(&mut socket),
+            )
+            .await;
+            let Some((_head, body)) = read.ok().flatten() else {
+                return;
+            };
+            *captured.lock().expect("lock") = body;
+
+            let mut response = String::from(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            for frame in frames {
+                response.push_str(frame);
+            }
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+            let _ = socket.shutdown().await;
+        });
+
+        port
+    }
+
+    #[tokio::test]
+    async fn the_stream_asks_for_usage_and_measures_the_decode_rate() {
+        // The sidecar only reports token counts and its decode timing
+        // when it is asked for them. Without `stream_options.include_usage`
+        // the final frame carries no usage at all, and Orion has no way to
+        // tell how fast the machine is actually running the model.
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let port = mock_sse_server(
+            vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"completion_tokens\":80,\"prompt_tokens\":12,\"total_tokens\":92}}\n\n",
+                "data: [DONE]\n\n",
+            ],
+            captured.clone(),
+        )
+        .await;
+
+        let engine = Engine::new();
+        engine
+            .set_config(EngineConfig {
+                model_path: std::path::PathBuf::from("/tmp/x.gguf"),
+                host: "127.0.0.1".into(),
+                port,
+                auth_token: "t".into(),
+                ctx_size: 512,
+                threads: 1,
+            })
+            .await;
+
+        let reply = engine
+            .chat_stream(
+                vec![ChatMessage {
+                    role: "user".into(),
+                    content: "hi".into(),
+                }],
+                |_| {},
+            )
+            .await
+            .expect("stream");
+
+        assert_eq!(reply, "Hello world");
+
+        let request = captured.lock().expect("lock").clone();
+        assert!(
+            request.contains("include_usage"),
+            "the request must ask the sidecar for token usage: {request}"
+        );
+
+        let rate = engine.last_rate().await.expect("a rate must be recorded");
+        assert_eq!(
+            rate.completion_tokens, 80,
+            "the completion token count must come from the sidecar's usage"
+        );
+        assert!(rate.tokens_per_second > 0.0);
+    }
+
+    #[tokio::test]
+    async fn the_sidecars_own_decode_timing_is_preferred() {
+        // llama.cpp reports how fast it decoded. That number excludes
+        // prompt evaluation and transport, so it measures the model
+        // rather than the connection, and it is the figure the
+        // step-down policy should act on.
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let port = mock_sse_server(
+            vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"completion_tokens\":100},\"timings\":{\"predicted_per_second\":82.93,\"prompt_per_second\":177.32}}\n\n",
+                "data: [DONE]\n\n",
+            ],
+            captured,
+        )
+        .await;
+
+        let engine = Engine::new();
+        engine
+            .set_config(EngineConfig {
+                model_path: std::path::PathBuf::from("/tmp/x.gguf"),
+                host: "127.0.0.1".into(),
+                port,
+                auth_token: "t".into(),
+                ctx_size: 512,
+                threads: 1,
+            })
+            .await;
+
+        engine
+            .chat_stream(
+                vec![ChatMessage {
+                    role: "user".into(),
+                    content: "hi".into(),
+                }],
+                |_| {},
+            )
+            .await
+            .expect("stream");
+
+        let rate = engine.last_rate().await.expect("a rate must be recorded");
+        assert_eq!(rate.source, RateSource::Sidecar);
+        assert!(
+            (rate.tokens_per_second - 82.93).abs() < 0.01,
+            "the sidecar's own decode timing must be used verbatim: {}",
+            rate.tokens_per_second
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_usage_still_measures_something() {
+        // An older sidecar reports neither usage nor timings. Orion must
+        // still measure the rate from the tokens it saw, or the automatic
+        // step-down silently stops working on that build.
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let port = mock_sse_server(
+            vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"c\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            ],
+            captured,
+        )
+        .await;
+
+        let engine = Engine::new();
+        engine
+            .set_config(EngineConfig {
+                model_path: std::path::PathBuf::from("/tmp/x.gguf"),
+                host: "127.0.0.1".into(),
+                port,
+                auth_token: "t".into(),
+                ctx_size: 512,
+                threads: 1,
+            })
+            .await;
+
+        engine
+            .chat_stream(
+                vec![ChatMessage {
+                    role: "user".into(),
+                    content: "hi".into(),
+                }],
+                |_| {},
+            )
+            .await
+            .expect("stream");
+
+        let rate = engine.last_rate().await.expect("a rate must be recorded");
+        assert_eq!(rate.source, RateSource::Client);
+        assert_eq!(
+            rate.completion_tokens, 3,
+            "the streamed deltas stand in for the missing usage"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_engine_is_not_generating_while_it_is_idle() {
+        // The step-down reloads the resident model, and doing that under a
+        // running generation would kill the answer the user is reading.
+        let engine = Engine::new();
+        assert!(!engine.is_generating());
     }
 }

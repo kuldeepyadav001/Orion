@@ -2649,6 +2649,58 @@ kbd {
   animation: rotate-spinner 1s infinite linear;
 }
 
+/* The automatic step-down is informational, not an alarm: it says what
+   Orion decided and why, and it clears itself. */
+.stepdown-pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: rgba(255, 176, 32, 0.09);
+  border: 1px solid rgba(255, 176, 32, 0.28);
+  color: var(--warn);
+  font-size: 12px;
+  margin: 6px 0;
+}
+
+.stepdown-pill strong {
+  color: var(--text);
+}
+
+.stepdown-pill.offer {
+  gap: 12px;
+  justify-content: space-between;
+}
+
+.stepdown-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.stepdown-actions button {
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 176, 32, 0.45);
+  background: rgba(255, 176, 32, 0.16);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.stepdown-actions button.ghost {
+  background: transparent;
+  border-color: rgba(255, 255, 255, 0.18);
+  color: var(--muted);
+}
+
+.stepdown-actions button:hover {
+  background: rgba(255, 176, 32, 0.26);
+}
+
 @keyframes rotate-spinner {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }

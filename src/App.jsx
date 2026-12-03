@@ -323,6 +323,8 @@ export default function App() {
   const [copiedIndex, setCopiedIndex] = useState(null);
   const [modelInfo, setModelInfo] = useState(null);
   const [swapping, setSwapping] = useState(null);
+  const [stepdown, setStepdown] = useState(null);
+  const [stepdownOffer, setStepdownOffer] = useState(null);
 
   // Permanent Chat History states
   const [sessions, setSessions] = useState([]);
@@ -784,6 +786,62 @@ export default function App() {
       unlistenSwapped?.();
     };
   }, [refreshModelInfo]);
+
+  // Automatic step-down: Orion measured the decode rate and found the
+  // model too slow for this machine, so it is dropping to a smaller one.
+  // The user is told, because a model change the user did not ask for
+  // is exactly the kind of thing that must never be silent.
+  useEffect(() => {
+    let unlisten;
+    let timer;
+
+    listen("engine://stepdown", (e) => {
+      const payload = e.payload || {};
+      setStepdown(payload);
+      // The notice is informational, not an error: it clears itself.
+      clearTimeout(timer);
+      timer = setTimeout(() => setStepdown(null), 12000);
+    }).then((un) => {
+      unlisten = un;
+    });
+
+    return () => {
+      clearTimeout(timer);
+      unlisten?.();
+    };
+  }, []);
+
+  // The offer: Orion measured the model as too slow and asks whether to
+  // step down to a smaller one. Nothing is loaded until the user says
+  // yes, and the offer stays until they answer it.
+  useEffect(() => {
+    let unlisten;
+
+    listen("engine://stepdown-offer", (e) => {
+      setStepdownOffer(e.payload || {});
+    }).then((un) => {
+      unlisten = un;
+    });
+
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  const answerStepdownOffer = async (accept) => {
+    try {
+      if (accept) {
+        await invoke("accept_stepdown");
+      } else {
+        await invoke("dismiss_stepdown");
+      }
+      refreshModelInfo();
+    } catch {
+      /* the panel shows the error; the offer stays until it is answered */
+    } finally {
+      setStepdownOffer(null);
+    }
+  };
 
   // Listen for live web search status
   useEffect(() => {
@@ -2099,6 +2157,35 @@ export default function App() {
                 <div className="swapping-pill">
                   <span className="swap-spinner"><IconRotateCw size={13} className="spin" /></span>
                   <span>Sequential Memory Handoff: Swapping to <strong>{swapping.to}</strong> model in RAM…</span>
+                </div>
+              )}
+
+              {stepdown && (
+                <div className="stepdown-pill">
+                  <strong>Automatic step-down:</strong> {stepdown.from} → {stepdown.to}.
+                  <span> {stepdown.reason}</span>
+                </div>
+              )}
+
+              {stepdownOffer && (
+                <div className="stepdown-pill offer">
+                  <span>
+                    <strong>This model is too slow for this machine</strong> — measured{" "}
+                    {Number(stepdownOffer.tokens_per_second || 0).toFixed(1)} tok/s.
+                    Step down from {stepdownOffer.from} to {stepdownOffer.to}?
+                  </span>
+                  <span className="stepdown-actions">
+                    <button type="button" onClick={() => answerStepdownOffer(true)}>
+                      Step down
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost"
+                      onClick={() => answerStepdownOffer(false)}
+                    >
+                      Keep it
+                    </button>
+                  </span>
                 </div>
               )}
 

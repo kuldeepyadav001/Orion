@@ -178,6 +178,64 @@ pub fn resolve_weights(models: &ModelManager, tier: Tier, role: ModelRole) -> Re
     Err(OrionError::NoModel)
 }
 
+/// The catalogue tier of the model that is actually resident.
+///
+/// The resident file is not always the catalogue model of the *active*
+/// tier: `resolve_weights` prefers a dedicated role model, and falls back
+/// to "the best installed model of any tier" when the active tier's own
+/// model is not on disk. The automatic step-down needs the tier of the
+/// file that is really loaded, because that is the file whose speed it
+/// measured and the file it wants to replace.
+pub fn resident_catalogue_tier(models: &ModelManager, resident: &Path) -> Option<Tier> {
+    models
+        .registry()
+        .iter()
+        .find(|spec| models.local_path(spec) == resident)
+        .map(|spec| spec.tier)
+}
+
+/// The smaller catalogue model a step down would load.
+///
+/// The candidate is only offered when it would genuinely change what is
+/// resident:
+///
+/// * the lower tier's model must be installed, or there is nothing to
+///   load;
+/// * it must be a different file from the one that is resident now.
+///
+/// The second condition matters more than it looks. A dedicated role
+/// model — the coder weights, the reasoning weights — shadows the tier
+/// catalogue entirely, so dropping the tier would reload the very same
+/// file. Reporting "stepped down to T2" while the same 7 GB of weights
+/// stayed in RAM would be a lie.
+pub fn step_down_candidate(
+    models: &ModelManager,
+    target_tier: Tier,
+    role: ModelRole,
+    resident: &Path,
+) -> Option<crate::stepdown::DemotionCandidate> {
+    // A dedicated role model shadows the tier catalogue, so a tier change
+    // would not change what is resident.
+    if !role_weights(models, role).is_empty() {
+        return None;
+    }
+
+    let spec = models.for_tier(target_tier)?;
+    if models.state_of(spec) != InstallState::Installed {
+        return None;
+    }
+
+    let path = models.local_path(spec);
+    if path == resident {
+        return None;
+    }
+
+    Some(crate::stepdown::DemotionCandidate {
+        to_tier: target_tier,
+        path,
+    })
+}
+
 /// Whether a turn asks for programming work.
 ///
 /// The General model is the front door: it handles text and speech and

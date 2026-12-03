@@ -27,6 +27,7 @@ pub mod browser;
 pub mod search;
 pub mod automation;
 pub mod prompt;
+pub mod stepdown;
 mod residency;
 
 use std::sync::Arc;
@@ -110,6 +111,463 @@ pub struct AppState {
     /// Ensures the lazy engine start happens exactly once, even if several
     /// messages are sent before it finishes loading.
     pub engine_started: Arc<tokio::sync::OnceCell<()>>,
+    /// The tier selection: the user's explicit choice, the tier the
+    /// automatic step-down moved to, and the last demotion.
+    ///
+    /// Held in memory so the decision is available without a database
+    /// round-trip on the hot path, and mirrored into the settings table
+    /// so it survives a restart.
+    pub tier_selection: Mutex<stepdown::TierSelection>,
+    /// The mutable half of the step-down state: the slow streak and the
+    /// time of the last demotion.
+    pub stepdown_state: Mutex<stepdown::StepDownState>,
+    /// Serialises resident-model reloads.
+    ///
+    /// The step-down reloads the model, the persona switch reloads the
+    /// model, and both can be triggered while a generation is in flight.
+    /// Without a lock they would tear down the sidecar underneath each
+    /// other and leave the engine with no model at all.
+    pub resident_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+/* ------------------------------------------------------------------ */
+/* automatic tier step-down (M1)                                       */
+/* ------------------------------------------------------------------ */
+
+/// Load the persisted tier selection.
+///
+/// A corrupt or missing row is not an error: the selection simply falls
+/// back to the profiler's recommendation, which is where it started.
+fn load_tier_selection(db: &Db) -> stepdown::TierSelection {
+    db.get_setting(stepdown::SELECTION_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Persist the tier selection so it survives a restart.
+fn save_tier_selection(db: &Db, selection: &stepdown::TierSelection) -> Result<()> {
+    let raw = serde_json::to_string(selection)
+        .map_err(|e| OrionError::Db(format!("failed to serialise tier selection: {e}")))?;
+    db.set_setting(stepdown::SELECTION_KEY, &raw)
+}
+
+/// Load the persisted step-down state (the slow streak and the cooldown).
+fn load_stepdown_state(db: &Db) -> stepdown::StepDownState {
+    db.get_setting(stepdown::STATE_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Persist the step-down state.
+fn save_stepdown_state(db: &Db, state: &stepdown::StepDownState) -> Result<()> {
+    let raw = serde_json::to_string(state)
+        .map_err(|e| OrionError::Db(format!("failed to serialise step-down state: {e}")))?;
+    db.set_setting(stepdown::STATE_KEY, &raw)
+}
+
+/// Consider dropping to a smaller model after a slow generation.
+///
+/// This is the automatic half of M1. The plan called for it and it had
+/// never been built: Orion measured real throughput but did nothing with
+/// the number. The rules that keep it honest:
+///
+/// * the measurement must be a real one — the sidecar's own decode
+///   timing, or a client-side fallback;
+/// * one slow answer is not enough, because a cold page cache or a
+///   background build is not the model being too slow;
+/// * the demotion must actually change what is resident, or it is
+///   skipped and the reason is reported;
+/// * the engine must be idle, because reloading the model underneath a
+///   running generation would kill the answer the user is reading;
+/// * the plan says "offer to step down", so by default the user is
+///   asked before anything is reloaded;
+/// * the user always wins — an explicit tier choice stops this entirely.
+async fn maybe_step_down(app: &tauri::AppHandle, state: &AppState) {
+    // Never touch the engine while it is answering.
+    if state.engine.is_generating() {
+        return;
+    }
+
+    let Some(rate) = state.engine.last_rate().await else {
+        return;
+    };
+
+    // Whether the step down may happen unattended. A tier the user
+    // pinned is an answer to the question Orion would ask, so it stops
+    // both the offer and the unattended demotion.
+    let auto_allowed = {
+        let selection = state.tier_selection.lock().await;
+        if selection.user_pinned() {
+            tracing::debug!("the user pinned a tier; leaving it alone");
+            return;
+        }
+        selection.auto_allowed()
+    };
+
+    let Some(resident) = state.engine.config().await.map(|c| c.model_path) else {
+        return;
+    };
+
+    // The tier of the file that is actually loaded, which is not always
+    // the tier the profiler recommended.
+    let Some(resident_tier) = residency::resident_catalogue_tier(&state.manager, &resident) else {
+        // A dedicated role model — the coder or reasoning weights — is not
+        // in the tier catalogue. Dropping the tier would reload the same
+        // file, so there is nothing to do.
+        return;
+    };
+
+    let Some(target_tier) = resident_tier.step_down() else {
+        return;
+    };
+
+    // The role of the resident weights decides what a step down would
+    // load: a role with dedicated weights keeps them.
+    let role = residency::role_of_path(&resident);
+    let candidate = residency::step_down_candidate(&state.manager, target_tier, role, &resident);
+
+    let policy = stepdown::StepDownPolicy::from_env();
+    let now = chrono::Utc::now().timestamp();
+
+    let decision = {
+        let mut sd = state.stepdown_state.lock().await;
+        let decision = stepdown::evaluate(
+            &policy,
+            &mut sd,
+            &rate,
+            resident_tier,
+            Some(&resident),
+            candidate.as_ref(),
+            auto_allowed,
+            now,
+        );
+        // The streak and the cooldown must survive a restart, or the
+        // machine would rediscover the same slow model every launch.
+        let db = state.db.lock().await;
+        if let Err(e) = save_stepdown_state(&db, &sd) {
+            tracing::warn!(error = %e, "could not persist the step-down state");
+        }
+        decision
+    };
+
+    match decision {
+        stepdown::StepDownDecision::Hold { reason } => {
+            tracing::info!(reason = %reason, "keeping the current model");
+        }
+        stepdown::StepDownDecision::Offer { offer, .. } => {
+            tracing::info!(
+                from = offer.from.as_str(),
+                to = offer.to.as_str(),
+                tps = offer.tokens_per_second,
+                "the model is too slow: offering to step down"
+            );
+            let _ = app.emit(
+                "engine://stepdown-offer",
+                serde_json::json!({
+                    "from": offer.from.as_str(),
+                    "to": offer.to.as_str(),
+                    "tokens_per_second": offer.tokens_per_second,
+                    "reason": offer.reason,
+                }),
+            );
+        }
+        stepdown::StepDownDecision::Demote {
+            from,
+            to,
+            path,
+            tokens_per_second,
+            reason,
+        } => {
+            tracing::info!(
+                from = from.as_str(),
+                to = to.as_str(),
+                tps = tokens_per_second,
+                "automatic step-down: dropping to a smaller model"
+            );
+            perform_step_down(app, state, from, to, path, tokens_per_second, reason).await;
+        }
+    }
+}
+
+/// Drop to a smaller model and reload it.
+///
+/// This is the one place a resident model is swapped because it is too
+/// slow, whether the decision was taken unattended or accepted by the
+/// user. The reload happens in the background: the user has just read
+/// an answer and must not wait for the next model to load before they
+/// can type again.
+#[allow(clippy::too_many_arguments)]
+async fn perform_step_down(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    from: Tier,
+    to: Tier,
+    path: std::path::PathBuf,
+    tokens_per_second: f64,
+    reason: String,
+) {
+    let now = chrono::Utc::now().timestamp();
+
+    // Record the decision before acting on it: if the reload fails, the
+    // tier we dropped to is still the honest answer for this machine.
+    {
+        let mut selection = state.tier_selection.lock().await;
+        selection.record_demotion(stepdown::DemotionRecord {
+            from,
+            to,
+            tokens_per_second,
+            reason: reason.clone(),
+            at: now,
+        });
+        let db = state.db.lock().await;
+        if let Err(e) = save_tier_selection(&db, &selection) {
+            tracing::warn!(error = %e, "could not persist the tier selection");
+        }
+    }
+
+    // The offer has been answered; it must not be asked again.
+    {
+        let mut sd = state.stepdown_state.lock().await;
+        sd.clear_offer();
+        sd.reset_streak();
+        let db = state.db.lock().await;
+        if let Err(e) = save_stepdown_state(&db, &sd) {
+            tracing::warn!(error = %e, "could not persist the step-down state");
+        }
+    }
+
+    // The active tier follows the demotion, so the next model
+    // resolution picks the smaller model even if the reload below has
+    // to be retried.
+    *state.active_tier.lock().await = to;
+
+    let _ = app.emit(
+        "engine://stepdown",
+        serde_json::json!({
+            "from": from.as_str(),
+            "to": to.as_str(),
+            "tokens_per_second": tokens_per_second,
+            "reason": reason,
+        }),
+    );
+
+    // The role of the weights that are being replaced decides what
+    // replaces them: a role with dedicated weights keeps them.
+    let role = state
+        .engine
+        .config()
+        .await
+        .map(|c| residency::role_of_path(&c.model_path))
+        .unwrap_or(residency::ModelRole::General);
+
+    let app = app.clone();
+    let engine = state.engine.clone();
+    let sidecars = state.sidecars.clone();
+    let manager = state.manager.clone();
+    let lock = state.resident_lock.clone();
+    let active_loaded = state.active_loaded_model.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let _guard = lock.lock().await;
+
+        let _ = app.emit(
+            "engine://swapping",
+            serde_json::json!({
+                "from": from.as_str(),
+                "to": to.as_str(),
+                "reason": reason,
+            }),
+        );
+
+        sidecars.terminate("llama-server (chat)");
+        engine
+            .set_status(
+                EngineState::Starting,
+                format!("Stepping down to {} model in RAM...", to.as_str()),
+            )
+            .await;
+
+        // Give the OS a moment to release the old weights.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+        start_engine(sidecars, app.clone(), engine.clone(), manager, to, role).await;
+        if engine.wait_until_ready(ENGINE_WAIT).await.is_ok() {
+            let mut loaded = active_loaded.lock().await;
+            *loaded = role.label().to_string();
+            let _ = app.emit(
+                "engine://swapped",
+                serde_json::json!({ "active": role.label() }),
+            );
+        }
+        let _ = app.emit(
+            "engine://stepdown-complete",
+            serde_json::json!({ "to": to.as_str(), "model": path.display().to_string() }),
+        );
+    });
+}
+
+/// Report the automatic step-down state to the UI.
+#[tauri::command]
+async fn stepdown_status(state: State<'_, AppState>) -> Result<stepdown::StepDownStatus> {
+    let selection = state.tier_selection.lock().await.clone();
+    let effective = *state.active_tier.lock().await;
+    let last_rate = state.engine.last_rate().await;
+    let pending_offer = state.stepdown_state.lock().await.pending_offer.clone();
+
+    // The recommendation is what the profiler says this machine can do,
+    // independent of any demotion.
+    let recommended = state.profile.recommend().tier;
+
+    Ok(stepdown::StepDownStatus {
+        auto_enabled: selection.auto_enabled && selection.override_tier.is_none(),
+        recommended_tier: recommended,
+        effective_tier: effective,
+        user_override: selection.override_tier.is_some(),
+        last_rate,
+        last_demotion: selection.last_demotion.clone(),
+        pending_offer,
+        min_tokens_per_second: stepdown::StepDownPolicy::from_env().min_tokens_per_second,
+    })
+}
+
+/// Switch the unattended step-down on or off.
+///
+/// Turning it off does not change the tier that is loaded now; it only
+/// stops Orion from changing it again on its own.
+///
+/// Turning it on while an offer is waiting makes that offer redundant —
+/// the unattended mode would have acted on it — so it is cleared and the
+/// next slow generation is handled without asking.
+#[tauri::command]
+async fn set_auto_stepdown(enabled: bool, state: State<'_, AppState>) -> Result<bool> {
+    {
+        let mut selection = state.tier_selection.lock().await;
+        selection.auto_enabled = enabled;
+        let db = state.db.lock().await;
+        save_tier_selection(&db, &selection)?;
+    }
+    if enabled {
+        let mut sd = state.stepdown_state.lock().await;
+        sd.clear_offer();
+        let db = state.db.lock().await;
+        save_stepdown_state(&db, &sd)?;
+    }
+    tracing::info!(enabled, "automatic step-down toggled");
+    Ok(enabled)
+}
+
+/// Forget every tier decision and hand the choice back to the machine.
+///
+/// This clears both an explicit override and a previous demotion, so the
+/// profiler's recommendation applies again.
+#[tauri::command]
+async fn reset_tier_selection(state: State<'_, AppState>) -> Result<Tier> {
+    let recommended = state.profile.recommend().tier;
+    {
+        let mut selection = state.tier_selection.lock().await;
+        selection.clear();
+        let db = state.db.lock().await;
+        save_tier_selection(&db, &selection)?;
+    }
+    {
+        let mut sd = state.stepdown_state.lock().await;
+        *sd = stepdown::StepDownState::default();
+        let db = state.db.lock().await;
+        save_stepdown_state(&db, &sd)?;
+    }
+    *state.active_tier.lock().await = recommended;
+    tracing::info!(
+        tier = recommended.as_str(),
+        "tier selection reset to the recommendation"
+    );
+    Ok(recommended)
+}
+
+/// Accept the offer to step down to a smaller model.
+///
+/// The user said yes, so the same thing the unattended mode would have
+/// done happens now: the smaller model is loaded and the tier is
+/// remembered.
+#[tauri::command]
+async fn accept_stepdown(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<Tier> {
+    let offer = {
+        let sd = state.stepdown_state.lock().await;
+        sd.pending_offer.clone()
+    };
+    let Some(offer) = offer else {
+        return Err(OrionError::Engine(
+            "there is no step-down offer waiting for an answer".into(),
+        ));
+    };
+
+    // The resident model may have changed since the offer was made, so
+    // the candidate is resolved again rather than trusted from a
+    // possibly-stale decision.
+    let resident = state
+        .engine
+        .config()
+        .await
+        .map(|c| c.model_path)
+        .ok_or_else(|| OrionError::Engine("there is no model loaded to step down from".into()))?;
+    let resident_tier = residency::resident_catalogue_tier(&state.manager, &resident)
+        .ok_or_else(|| OrionError::Engine("the resident model is not a tier model".into()))?;
+    let role = residency::role_of_path(&resident);
+    let candidate = residency::step_down_candidate(&state.manager, offer.to, role, &resident)
+        .ok_or_else(|| {
+            OrionError::Engine(format!("the {} model is not installed", offer.to.as_str()))
+        })?;
+
+    tracing::info!(
+        from = offer.from.as_str(),
+        to = offer.to.as_str(),
+        "the user accepted the step down"
+    );
+
+    perform_step_down(
+        &app,
+        &state,
+        resident_tier,
+        offer.to,
+        candidate.path,
+        offer.tokens_per_second,
+        offer.reason,
+    )
+    .await;
+
+    Ok(offer.to)
+}
+
+/// Keep the current model and stop asking.
+///
+/// Declining is an answer, so it is remembered: the tier the user kept
+/// is pinned, which is what stops both the offer and the unattended
+/// demotion. "Reset to the recommended tier" undoes it.
+#[tauri::command]
+async fn dismiss_stepdown(state: State<'_, AppState>) -> Result<Tier> {
+    let current = *state.active_tier.lock().await;
+
+    {
+        let mut sd = state.stepdown_state.lock().await;
+        sd.clear_offer();
+        sd.reset_streak();
+        let db = state.db.lock().await;
+        save_stepdown_state(&db, &sd)?;
+    }
+
+    // Pin the tier that is running now: the user has chosen it.
+    {
+        let mut selection = state.tier_selection.lock().await;
+        selection.override_tier = Some(current);
+        let db = state.db.lock().await;
+        save_tier_selection(&db, &selection)?;
+    }
+
+    tracing::info!(tier = current.as_str(), "the user kept the current model");
+    Ok(current)
 }
 
 /* ------------------------------------------------------------------ */
@@ -554,6 +1012,13 @@ async fn send_message(
                     }
                 }
                 let _ = app_for_task.emit("chat://done", ());
+
+                // The answer is delivered; now that the engine is quiet,
+                // the measured throughput can be acted on. A machine that
+                // cannot keep up drops to a smaller model rather than
+                // making every reply take half a minute.
+                let app_handle = app_for_task.clone();
+                maybe_step_down(&app_handle, &app_handle.state::<AppState>()).await;
             }
             Err(e) => {
                 tracing::error!(error = %e, "generation failed");
@@ -2036,11 +2501,28 @@ async fn forget_document(document_id: String, state: State<'_, AppState>) -> Res
 }
 
 /// Override the recommended tier. Takes effect on the next engine start.
+///
+/// An explicit choice also stops the automatic step-down from changing
+/// the tier again: the user has spoken, and Orion does not get to argue.
 #[tauri::command]
 async fn set_active_tier(tier: String, state: State<'_, AppState>) -> Result<Tier> {
     let tier =
         Tier::parse(&tier).ok_or_else(|| OrionError::Config(format!("unknown tier: {tier}")))?;
     *state.active_tier.lock().await = tier;
+    {
+        let mut selection = state.tier_selection.lock().await;
+        selection.override_tier = Some(tier);
+        let db = state.db.lock().await;
+        save_tier_selection(&db, &selection)?;
+    }
+    // Choosing a tier by hand answers the question the offer was asking,
+    // so the offer is withdrawn.
+    {
+        let mut sd = state.stepdown_state.lock().await;
+        sd.clear_offer();
+        let db = state.db.lock().await;
+        save_stepdown_state(&db, &sd)?;
+    }
     tracing::info!(tier = tier.as_str(), "active tier overridden by user");
     Ok(tier)
 }
@@ -2740,7 +3222,7 @@ pub fn run() {
             // and they decide which model the engine will later try to load.
             // The model itself is NOT loaded here — see presence::startup for
             // why that would lose the one-second budget outright.
-            let (profile, recommendation, manager, tier, session_id) =
+            let (profile, recommendation, manager, tier, session_id, selection, stepdown_state) =
                 timed(&mut trace, presence::Phase::Config, || -> Result<_> {
                     let profile = HardwareProfile::detect_or_forced();
                     let recommendation = profile.recommend();
@@ -2762,7 +3244,22 @@ pub fn run() {
                     let models_dir = data_dir.join("models");
                     std::fs::create_dir_all(&models_dir).ok();
                     let manager = Arc::new(ModelManager::new(models_dir).with_registry_file());
-                    let tier = recommendation.tier;
+
+                    // The tier that is actually used: the user's explicit
+                    // choice if there is one, otherwise the tier the
+                    // automatic step-down moved to, otherwise the
+                    // profiler's recommendation.
+                    let selection = load_tier_selection(&database);
+                    let tier = selection.effective_tier(recommendation.tier);
+                    if let Some(demotion) = &selection.last_demotion {
+                        tracing::info!(
+                            from = demotion.from.as_str(),
+                            to = demotion.to.as_str(),
+                            tps = demotion.tokens_per_second,
+                            "restored the automatic step-down from a previous run"
+                        );
+                    }
+                    let stepdown_state = load_stepdown_state(&database);
 
                     // Restore the last active session, or pick the most recent one from SQLite,
                     // or create a fresh one if no conversations exist yet.
@@ -2790,7 +3287,7 @@ pub fn run() {
                     };
                     let _ = database.set_setting("last_active_session", &session_id);
 
-                    Ok((profile, recommendation, manager, tier, session_id))
+                    Ok((profile, recommendation, manager, tier, session_id, selection, stepdown_state))
                 })?;
             let _ = &recommendation;
 
@@ -2830,6 +3327,9 @@ pub fn run() {
                 browser: browser_mgr.clone(),
                 automation: automation_mgr.clone(),
                 engine_started: Arc::new(tokio::sync::OnceCell::new()),
+                tier_selection: Mutex::new(selection),
+                stepdown_state: Mutex::new(stepdown_state),
+                resident_lock: Arc::new(tokio::sync::Mutex::new(())),
             });
 
             // Inactivity Sleep Watchdog (M10 Enterprise Kernel Hardening):
@@ -2992,6 +3492,11 @@ pub fn run() {
             list_models,
             active_tier,
             set_active_tier,
+            stepdown_status,
+            set_auto_stepdown,
+            reset_tier_selection,
+            accept_stepdown,
+            dismiss_stepdown,
             add_documents,
             library_status,
             forget_document,
