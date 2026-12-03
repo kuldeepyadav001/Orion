@@ -91,6 +91,12 @@ Implemented today:
   SQLite WAL with an **undo journal**. Document/action separation is enforced at the
   broker, not at the call site.
 - **PIN screen lock** — salted SHA-256, never stored in the clear.
+- **Actions off by default** — a global opt-in (`src-tauri/src/actions.rs`)
+  with an explicit warning screen at first launch. Until the user accepts
+  it, Orion can chat and read the documents they imported, but it cannot
+  open a window, drive the browser, reach the network, write a file or
+  touch their mail. Opting in does not bypass the tiers below: it means
+  actions may be *attempted*, not that they are *allowed*.
 - **Isolated browser profile** (`~/.orion/browser_profile`) and a JobObject with
   `KILL_ON_JOB_CLOSE` on Windows, so a browser crash cannot outlive the app.
 - **Zero-egress certification** for the agent's tool path, and **0/250** attack success
@@ -133,6 +139,10 @@ Downloads are checksum-verified.
 Orion is pre-alpha and unreleased; there are no users to protect yet. Once released, please
 report privately via GitHub Security Advisories on
 [the repository](https://github.com/kuldeepyadav001/Orion) rather than opening a public issue.
+
+The full policy — how to report, what to include, what is in scope, and what
+to expect in return — is in [`SECURITY.md`](../SECURITY.md) at the repository
+root, which is where GitHub looks for it.
 
 ---
 

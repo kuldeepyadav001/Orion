@@ -817,6 +817,107 @@ async function runTests() {
   );
 
   // ------------------------------------------------------------
+  // SUITE 10: GLOBAL ACTION OPT-IN (public release condition)
+  // ------------------------------------------------------------
+  // The release plan requires "actions off by default with an explicit
+  // opt-in warning screen". These mirror the policy in
+  // src-tauri/src/actions.rs so a regression in either copy is visible.
+  console.log("\n▶ SUITE 10: Global Action Opt-In (Actions Off By Default)");
+
+  const actionsRs = readFileSync(resolve(root, "src-tauri/src/actions.rs"), "utf-8");
+  const actionsLib = readFileSync(resolve(root, "src-tauri/src/lib.rs"), "utf-8");
+  const optInScreen = readFileSync(resolve(root, "src/ActionOptInScreen.jsx"), "utf-8");
+  const appJsx = readFileSync(resolve(root, "src/App.jsx"), "utf-8");
+
+  assert(
+    /pub const SETTING_KEY_ACTION_OPT_IN: &str = "action_opt_in"/.test(actionsRs) &&
+      /pub const SETTING_KEY_ACTION_OPT_IN_ACK: &str = "action_opt_in_ack"/.test(actionsRs),
+    "The opt-in decision and its acknowledgement are stored separately"
+  );
+  assert(
+    /enabled: decision\.as_deref\(\) == Some\("accepted"\)/.test(actionsRs),
+    "Actions are enabled only by an explicit acceptance, never by default"
+  );
+  assert(
+    /if enabled && !acknowledged/.test(actionsRs) &&
+      /actions cannot be enabled without the warning screen being acknowledged/.test(actionsRs),
+    "Actions cannot be enabled without the warning screen being acknowledged"
+  );
+  assert(
+    /fn a_fresh_install_has_actions_off_and_unacknowledged/.test(actionsRs),
+    "A fresh install has actions off and the warning screen unanswered"
+  );
+
+  // The backend command surface.
+  assert(
+    /async fn get_action_opt_in/.test(actionsLib) &&
+      /async fn set_action_opt_in/.test(actionsLib),
+    "The frontend can read and record the action opt-in decision"
+  );
+
+  // Every action-performing command must pass through the gate.
+  const gatedCommands = [
+    "desktop_launch_app",
+    "desktop_click",
+    "desktop_type",
+    "desktop_hotkey",
+    "desktop_focus_window",
+    "desktop_close_window",
+    "browser_navigate",
+    "browse_and_summarize",
+    "web_search",
+    "save_generated_document",
+    "open_document",
+    "show_in_folder",
+    "sync_user_inbox",
+    "delete_inbox_email",
+    "draft_email_response",
+  ];
+  for (const cmd of gatedCommands) {
+    const fnBody = actionsLib.slice(actionsLib.indexOf(`async fn ${cmd}(`));
+    const before = fnBody.slice(0, fnBody.indexOf("\n}\n"));
+    assert(
+      /require_action_opt_in\(&state, "[a-z_]+"\)\.await\?/.test(before),
+      `The ${cmd} command is gated by the global action opt-in`
+    );
+  }
+
+  // The two paths that act without the user clicking anything are the
+  // ones that matter most, so they are checked separately.
+  assert(
+    /let desktop_allowed = actions_enabled;/.test(actionsLib) &&
+      /automation::detect_and_execute_desktop_action/.test(actionsLib),
+    "The autonomous desktop hook runs only when actions are enabled"
+  );
+  assert(
+    /let search_intent_query = if actions_enabled/.test(actionsLib),
+    "The autonomous web-search hook runs only when actions are enabled"
+  );
+
+  // The warning screen itself.
+  assert(
+    /export default function ActionOptInScreen/.test(optInScreen),
+    "There is an explicit action opt-in warning screen"
+  );
+  assert(
+    /set_action_opt_in/.test(optInScreen) &&
+      /acknowledged: true/.test(optInScreen),
+    "The warning screen records the decision with the acknowledgement flag set"
+  );
+  assert(
+    /decide\(false\)/.test(optInScreen) && /decide\(true\)/.test(optInScreen),
+    "The warning screen offers a real choice: actions on or actions off"
+  );
+  assert(
+    /get_action_opt_in/.test(appJsx) && /ActionOptInScreen/.test(appJsx),
+    "The app reads the opt-in state and shows the warning screen"
+  );
+  assert(
+    /!actionOptIn\.acknowledged/.test(appJsx),
+    "The warning screen is shown only while it has never been answered"
+  );
+
+  // ------------------------------------------------------------
   // SUMMARY
   // ------------------------------------------------------------
   console.log("\n============================================================");

@@ -32,8 +32,10 @@ Building `main` gives you:
 **Not in this build:**
 
 - **A signed, single-file installer.** The stock Tauri bundler produces a
-  `.deb` and an `.AppImage` on Linux and `.msi`/`.exe` on Windows, but nothing
-  is signed and no checksums are published.
+  `.deb` and an `.AppImage` on Linux and `.msi`/`.exe` on Windows. The build
+  publishes `SHA256SUMS` beside the installers so you can check what you
+  downloaded, but nothing is signed, so Windows will still show an
+  "unknown publisher" warning.
 - **macOS support.** Windows and Linux first; macOS lands after v1.
 - **The global hotkey on a real desktop session.** It registers under a
   virtual display, but a virtual display has no session bus, so the
@@ -52,11 +54,18 @@ model, 1 GB toolchains) and a working internet connection for the build. The
 app itself runs offline afterwards.
 
 **Nothing here has ever been run on a real desktop.** It compiles, it passes
-613 Rust tests and 107 JS assertions, clippy and the dependency audit are
+619 Rust tests and 134 JS assertions, clippy and the dependency audit are
 clean — but the window and tray icon have only ever been seen under a virtual
 display, and `Win+O` has never been pressed, because the machine I build on
 has no display session. You are the first person to actually run it. Expect
 problems, and see [When it breaks](#when-it-breaks).
+
+**On first launch, Orion asks whether it may act on your machine.** It starts
+with actions off: it can chat and read the documents you import, but it
+cannot open windows, drive the browser, reach the network, write files or
+touch your mail until you accept. There is a choice on that screen, and
+"leave actions off" is a real one — you can turn them on later from the
+System Panel.
 
 ---
 

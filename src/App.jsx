@@ -8,6 +8,7 @@ import DropZone from "./DropZone.jsx";
 import Logo from "./Logo";
 import VoiceButton from "./VoiceButton";
 import OnboardingWizard from "./OnboardingWizard";
+import ActionOptInScreen from "./ActionOptInScreen";
 import CodeBlock from "./CodeBlock";
 import { LockScreen, LockSettingsModal } from "./LockScreen";
 import { ChatHistoryList } from "./ChatSidebar";
@@ -317,6 +318,10 @@ export default function App() {
   const [speaking, setSpeaking] = useState(false);
   const [autoSpeak, setAutoSpeak] = useState(true);
   const [showOnboarding, setShowOnboarding] = useState(false);
+  // Global action opt-in. `null` means the state has not been read yet.
+  // The warning screen is shown when the backend reports that it has never
+  // been acknowledged.
+  const [actionOptIn, setActionOptIn] = useState(null);
   const [persona, setPersona] = useState(null);
   const [lockStatus, setLockStatus] = useState({ enabled: false, locked: false, hint: null });
   const [showLockSettings, setShowLockSettings] = useState(false);
@@ -937,6 +942,13 @@ export default function App() {
     invoke("hotkey_label")
       .then(setHotkey)
       .catch(() => {});
+
+    // Read the global action opt-in state. The warning screen is shown
+    // only when the backend says it has never been acknowledged, so a user
+    // who already decided never sees it again.
+    invoke("get_action_opt_in")
+      .then(setActionOptIn)
+      .catch(() => setActionOptIn({ enabled: false, acknowledged: true }));
 
     invoke("get_active_persona")
       .then(async (actPersona) => {
@@ -2413,6 +2425,15 @@ export default function App() {
             setShowOnboarding(false);
             invoke("get_active_persona").then(setPersona).catch(() => {});
           }}
+        />
+      )}
+
+      {/* The action opt-in warning screen. It renders above everything
+          else, because until the user has answered it, actions are off
+          and Orion cannot do anything to their machine. */}
+      {actionOptIn && !actionOptIn.acknowledged && (
+        <ActionOptInScreen
+          onDecided={(state) => setActionOptIn(state)}
         />
       )}
 

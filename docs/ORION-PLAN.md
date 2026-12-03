@@ -343,10 +343,14 @@ project).
 
 **Public release conditions:** LICENSE (Serina still has none — legally unusable), signed
 binaries, published hashes, security policy, **actions off by default with an explicit
-opt-in warning screen.** As of 2026-12-03 the LICENSE exists and `docs/SECURITY.md`
-documents the threat model; a *vulnerability reporting policy* — where a
-researcher should send a finding — is still missing, as are signed binaries,
-published hashes and the global action opt-in screen.
+opt-in warning screen.** As of 2026-12-03 four of the five are met: the LICENSE
+exists, `SECURITY.md` at the repository root is the reporting policy (the threat
+model stays in `docs/SECURITY.md`), `scripts/build-release.sh` publishes
+`SHA256SUMS` beside the installers, and actions are off until the user accepts
+the warning screen in `src/ActionOptInScreen.jsx`. **Signed binaries are still
+missing** — that needs a code-signing certificate and, for macOS, an Apple
+Developer ID, which the codebase cannot obtain for itself. The current status
+of each condition is tracked in `docs/PROJECT-STATE.md` §10b.
 
 ---
 

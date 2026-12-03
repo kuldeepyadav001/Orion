@@ -25,6 +25,7 @@ export default function SystemPanel({ onClose, onPersonaChanged }) {
   const [showAudits, setShowAudits] = useState(false);
   const [securityPosture, setSecurityPosture] = useState(null);
   const [stepdown, setStepdown] = useState(null);
+  const [actionOptIn, setActionOptIn] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
 
@@ -39,7 +40,7 @@ export default function SystemPanel({ onClose, onPersonaChanged }) {
   useEffect(() => {
     (async () => {
       try {
-        const [p, r, m, a, plist, actP, secP] = await Promise.all([
+        const [p, r, m, a, plist, actP, secP, optIn] = await Promise.all([
           invoke("hardware_profile"),
           invoke("tier_recommendation"),
           invoke("list_models"),
@@ -47,6 +48,7 @@ export default function SystemPanel({ onClose, onPersonaChanged }) {
           invoke("list_personas"),
           invoke("get_active_persona"),
           invoke("security_posture").catch(() => null),
+          invoke("get_action_opt_in").catch(() => null),
         ]);
         setProfile(p);
         setRec(r);
@@ -55,6 +57,7 @@ export default function SystemPanel({ onClose, onPersonaChanged }) {
         setPersonas(plist || []);
         setActivePersona(actP);
         if (secP) setSecurityPosture(secP);
+        if (optIn) setActionOptIn(optIn);
         refreshStepdown();
 
         // Load saved specialist preference from localStorage or active non-general persona
@@ -512,6 +515,42 @@ export default function SystemPanel({ onClose, onPersonaChanged }) {
             Two-domain isolation and path containment (<code>RESOLVE_BENEATH</code>) are active.
             All tool interactions are recorded in an append-only audit log.
           </p>
+
+          <div className="action-optin-toggle">
+            <div>
+              <strong>Actions on this computer</strong>
+              <p className="muted tiny">
+                {actionOptIn?.enabled
+                  ? "On. Orion may open windows, drive the browser, reach the network, write files and handle mail."
+                  : "Off. Orion can chat and read the documents you imported, but it cannot touch anything else on this machine."}
+              </p>
+            </div>
+            <button
+              className="ghost small"
+              disabled={busy || !actionOptIn}
+              onClick={async () => {
+                setBusy(true);
+                setError(null);
+                try {
+                  // `acknowledged: true` — the warning screen already ran
+                  // at first launch. Turning actions *off* never needs the
+                  // warning; turning them *on* from here is only possible
+                  // after that screen was answered.
+                  const next = await invoke("set_action_opt_in", {
+                    enabled: !actionOptIn?.enabled,
+                    acknowledged: true,
+                  });
+                  setActionOptIn(next);
+                } catch (e) {
+                  setError(String(e || "Could not change the action setting"));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              {actionOptIn?.enabled ? "Turn actions off" : "Turn actions on"}
+            </button>
+          </div>
 
           {showAudits && (
             <div className="audit-log-container">

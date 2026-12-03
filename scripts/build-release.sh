@@ -120,3 +120,40 @@ EOF
     fi
   fi
 fi
+
+# 5. Publish checksums for every artefact we produced.
+#
+# "Published hashes" is one of the public release conditions. A user who
+# downloads an installer has no way to tell it apart from a tampered one
+# unless we publish a hash they can check against, and a hash nobody
+# publishes is not a check at all.
+#
+# The file is written next to the bundles as SHA256SUMS, in the format
+# `sha256sum` itself produces, so it can be verified with:
+#
+#     sha256sum -c SHA256SUMS
+#
+# It is written here rather than in CI because the artefacts are built
+# locally on the release machine; CI would have to download them back to
+# hash them, which is slower and hashes the same bytes either way.
+echo "==> [5/5] Publishing checksums..."
+BUNDLE_DIR="$ROOT/src-tauri/target/release/bundle"
+if [ -d "$BUNDLE_DIR" ]; then
+  ( cd "$BUNDLE_DIR" \
+    && find . -maxdepth 2 -type f \
+         \( -name '*.deb' -o -name '*.AppImage' -o -name '*.msi' \
+            -o -name '*.exe' -o -name '*.zip' -o -name '*.dmg' -o -name '*.app.tar.gz' \) \
+         -exec sha256sum {} + > SHA256SUMS 2>/dev/null || true )
+
+  if [ -s "$BUNDLE_DIR/SHA256SUMS" ]; then
+    echo "    SHA256SUMS written to src-tauri/target/release/bundle/SHA256SUMS:"
+    sed 's/^/      /' "$BUNDLE_DIR/SHA256SUMS"
+    echo
+    echo "    Publish this file alongside the installers. Verify with:"
+    echo "      sha256sum -c SHA256SUMS"
+  else
+    echo "    No installer artefacts found to hash."
+  fi
+else
+  echo "    No bundle directory; nothing to hash."
+fi

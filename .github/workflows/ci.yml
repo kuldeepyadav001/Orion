@@ -113,3 +113,5 @@ jobs:
           echo "clean"
       - name: LICENSE present
         run: test -f LICENSE || { echo "::error::LICENSE missing"; exit 1; }
+      - name: Security policy present
+        run: test -f SECURITY.md || { echo "::error::SECURITY.md missing"; exit 1; }

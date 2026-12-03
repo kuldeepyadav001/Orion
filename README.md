@@ -37,7 +37,7 @@ for an explicit list of what is *not* yet verified.
 | M9 | Desktop control + reversible writes | ✅ built and verified |
 | M10 | Sandboxed execution + **public release** | ✅ built and certified; zero egress |
 
-**Verification:** 613 Rust tests, 107 JS assertions, 0 lint warnings, and a
+**Verification:** 619 Rust tests, 134 JS assertions, 0 lint warnings, and a
 dependency audit that reports no known vulnerabilities. Model latency measured
 at 31.6 tok/s (0.5B) and 11.9 tok/s (1.5B) on a 2-core host; retrieval is
 13.0 ms end to end at 25,000 chunks.
@@ -147,6 +147,11 @@ Also enforced:
 - **Fail closed.** If the sandbox won't start, the tool refuses to run.
 - **Append-only audit log** the agent cannot reach, plus a full undo journal.
 - **Email is never sent automatically.** Orion drafts; you press send.
+- **Actions are off until you say so.** On first launch Orion shows a warning
+  screen and waits. Until you accept, it can chat and read the documents you
+  imported, but it cannot open a window, drive the browser, reach the
+  network, write a file or touch your mail. You can turn it back off from the
+  System Panel at any time.
 
 This design is a direct response to the 2026 wave of agentic RCE — Google Antigravity,
 CrewAI (CVE-2026-2275 and friends), Cursor, Claude Cowork. Every one of those products had a
@@ -184,7 +189,8 @@ means the same thing today as it does tomorrow.
 | [`docs/PROJECT-STATE.md`](docs/PROJECT-STATE.md) | **Master state record** — milestones, verification, measured results, defect history, decisions, known gaps |
 | [`docs/ORION-PLAN.md`](docs/ORION-PLAN.md) | Full plan, scope, milestones |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System design |
-| [`docs/SECURITY.md`](docs/SECURITY.md) | Threat model, reporting |
+| [`docs/SECURITY.md`](docs/SECURITY.md) | Threat model |
+| [`SECURITY.md`](SECURITY.md) | How to report a vulnerability |
 
 ---
 

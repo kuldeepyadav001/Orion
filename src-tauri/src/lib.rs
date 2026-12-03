@@ -7,6 +7,7 @@
 //! tokens and status, never the sidecar port, the auth token, or filesystem
 //! paths. Every capability it has is an explicit `#[tauri::command]`.
 
+pub mod actions;
 pub mod automation;
 pub mod broker;
 pub mod browser;
@@ -802,9 +803,20 @@ async fn send_message(
 
     // Autonomous Desktop Action Hook (Milestone 9 JARVIS OS Execution):
     // Directly executes OS actions on the PC (Calculator, Notepad, Explorer, Terminal, Window Focus/Close)
-    if let Some(desktop_res) =
+    //
+    // Gated by the global action opt-in: this path acts on the user's
+    // desktop without the user clicking anything, so it must not run
+    // unless they have said that is allowed.
+    let actions_enabled = {
+        let db = state.db.lock().await;
+        actions::get(&db)?.enabled
+    };
+    let desktop_allowed = actions_enabled;
+    if let Some(desktop_res) = if desktop_allowed {
         automation::detect_and_execute_desktop_action(&message, &state.automation).await
-    {
+    } else {
+        None
+    } {
         let direct_answer = desktop_res.direct_answer.clone();
         let emitter = app.clone();
         let session_id_clone = session_id.clone();
@@ -828,7 +840,17 @@ async fn send_message(
 
     // Autonomous Web Search Hook:
     // Detect natural search intent ("search ...", "serch ...", "stock price ...", "weather ...", "[web_search]")
-    let search_intent_query = search::detect_search_intent(&message);
+    //
+    // Gated by the global action opt-in. This path reaches the network
+    // without the user clicking anything — the intent is detected from the
+    // words in the message — so with actions off it must not fire. The
+    // answer then comes from the local model and library, which is what
+    // "offline-first" has to mean in practice.
+    let search_intent_query = if actions_enabled {
+        search::detect_search_intent(&message)
+    } else {
+        None
+    };
 
     let web_context = if let Some(ref clean_search_query) = search_intent_query {
         let _ = app.emit(
@@ -1200,6 +1222,7 @@ async fn save_generated_document(
     file_type: String,
     state: State<'_, AppState>,
 ) -> Result<GeneratedDocumentMeta> {
+    require_action_opt_in(&state, "save_generated_document").await?;
     let clean_filename = std::path::Path::new(&filename)
         .file_name()
         .and_then(|n| n.to_str())
@@ -1299,7 +1322,8 @@ async fn list_generated_documents() -> Result<Vec<GeneratedDocumentMeta>> {
 }
 
 #[tauri::command]
-async fn open_document(path: String) -> Result<()> {
+async fn open_document(path: String, state: State<'_, AppState>) -> Result<()> {
+    require_action_opt_in(&state, "open_document").await?;
     let is_url = path.starts_with("http://") || path.starts_with("https://");
     if !is_url {
         let p = std::path::Path::new(&path);
@@ -1336,7 +1360,8 @@ async fn open_document(path: String) -> Result<()> {
 }
 
 #[tauri::command]
-async fn show_in_folder(path: String) -> Result<()> {
+async fn show_in_folder(path: String, state: State<'_, AppState>) -> Result<()> {
+    require_action_opt_in(&state, "show_in_folder").await?;
     let p = std::path::Path::new(&path);
     if !p.exists() {
         return Err(OrionError::Config(format!("File does not exist: {path}")));
@@ -1488,6 +1513,7 @@ async fn draft_email_response(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String> {
+    require_action_opt_in(&state, "draft_email_response").await?;
     let email = {
         let db = state.db.lock().await;
         db.get_email(&id)?
@@ -1566,6 +1592,7 @@ async fn mark_inbox_email_read(
 
 #[tauri::command]
 async fn delete_inbox_email(id: String, state: State<'_, AppState>) -> Result<()> {
+    require_action_opt_in(&state, "delete_inbox_email").await?;
     let db = state.db.lock().await;
     db.delete_email(&id)
 }
@@ -1579,6 +1606,7 @@ async fn sync_user_inbox(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<usize> {
+    require_action_opt_in(&state, "sync_user_inbox").await?;
     let limit_val = limit.unwrap_or(20);
     let count = crate::email::sync::sync_inbox_via_imap(
         crate::email::sync::ImapConfig {
@@ -1665,6 +1693,7 @@ async fn browser_navigate(
     url: String,
     state: State<'_, AppState>,
 ) -> Result<browser::ax::AxSnapshot> {
+    require_action_opt_in(&state, "browser_navigate").await?;
     let db = state.db.lock().await;
     let _ = db.conn().execute(
         "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
@@ -1705,12 +1734,18 @@ async fn browser_close(state: State<'_, AppState>) -> Result<()> {
 /* ------------------------------------------------------------------ */
 
 #[tauri::command]
-async fn web_search(query: String, limit: Option<usize>) -> Result<Vec<search::SearchResult>> {
+async fn web_search(
+    query: String,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<search::SearchResult>> {
+    require_action_opt_in(&state, "web_search").await?;
     search::perform_web_search(&query, limit.unwrap_or(5)).await
 }
 
 #[tauri::command]
 async fn browse_and_summarize(url: String, state: State<'_, AppState>) -> Result<String> {
+    require_action_opt_in(&state, "browse_and_summarize").await?;
     let snap = state.browser.navigate(&url).await?;
     Ok(snap.semantic_tree_text)
 }
@@ -1737,6 +1772,7 @@ async fn desktop_snapshot(state: State<'_, AppState>) -> Result<automation::ax::
 
 #[tauri::command]
 async fn desktop_launch_app(app_name: String, state: State<'_, AppState>) -> Result<String> {
+    require_action_opt_in(&state, "desktop_launch_app").await?;
     let db = state.db.lock().await;
     let _ = db.conn().execute(
         "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
@@ -1760,6 +1796,7 @@ async fn desktop_click(
     button: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<String> {
+    require_action_opt_in(&state, "desktop_click").await?;
     let db = state.db.lock().await;
     let _ = db.conn().execute(
         "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
@@ -1780,6 +1817,7 @@ async fn desktop_click(
 
 #[tauri::command]
 async fn desktop_type(text: String, state: State<'_, AppState>) -> Result<String> {
+    require_action_opt_in(&state, "desktop_type").await?;
     let db = state.db.lock().await;
     let _ = db.conn().execute(
         "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
@@ -1796,6 +1834,7 @@ async fn desktop_type(text: String, state: State<'_, AppState>) -> Result<String
 
 #[tauri::command]
 async fn desktop_hotkey(keys: Vec<String>, state: State<'_, AppState>) -> Result<String> {
+    require_action_opt_in(&state, "desktop_hotkey").await?;
     let combo = keys.join("+");
     let db = state.db.lock().await;
     let _ = db.conn().execute(
@@ -1814,6 +1853,7 @@ async fn desktop_hotkey(keys: Vec<String>, state: State<'_, AppState>) -> Result
 
 #[tauri::command]
 async fn desktop_focus_window(target: String, state: State<'_, AppState>) -> Result<String> {
+    require_action_opt_in(&state, "desktop_focus_window").await?;
     let db = state.db.lock().await;
     let _ = db.conn().execute(
         "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
@@ -1831,6 +1871,7 @@ async fn desktop_focus_window(target: String, state: State<'_, AppState>) -> Res
 
 #[tauri::command]
 async fn desktop_close_window(target: String, state: State<'_, AppState>) -> Result<String> {
+    require_action_opt_in(&state, "desktop_close_window").await?;
     let db = state.db.lock().await;
     let _ = db.conn().execute(
         "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
@@ -2516,6 +2557,18 @@ async fn set_active_tier(tier: String, state: State<'_, AppState>) -> Result<Tie
 }
 
 /* ------------------------------------------------------------------ */
+/* global action opt-in (public release condition)                    */
+/* ------------------------------------------------------------------ */
+
+/* The helper is async because it needs the database lock to read the
+ * decision. It is called immediately before an action runs, so the lock is
+ * held for the length of one settings read and nothing else. */
+async fn require_action_opt_in(state: &AppState, action: &str) -> Result<()> {
+    let db = state.db.lock().await;
+    actions::require_enabled(&db, action)
+}
+
+/* ------------------------------------------------------------------ */
 /* capability broker (M5)                                             */
 /* ------------------------------------------------------------------ */
 
@@ -2555,6 +2608,35 @@ async fn broker_confirm_ticket(ticket_id: String, state: State<'_, AppState>) ->
 #[tauri::command]
 async fn broker_reject_ticket(ticket_id: String, state: State<'_, AppState>) -> Result<()> {
     state.broker.reject_ticket(&ticket_id).await
+}
+
+/* ------------------------------------------------------------------ */
+/* global action opt-in (public release condition)                    */
+/* ------------------------------------------------------------------ */
+
+/// Read the global action opt-in state.
+///
+/// A fresh install reports `enabled: false, acknowledged: false`: actions
+/// are off and the warning screen has not been shown yet.
+#[tauri::command]
+async fn get_action_opt_in(state: State<'_, AppState>) -> Result<actions::ActionOptIn> {
+    let db = state.db.lock().await;
+    actions::get(&db)
+}
+
+/// Record the user's decision about whether Orion may act on the machine.
+///
+/// `acknowledged` must be true, and the UI only sets it after it has
+/// actually rendered the warning screen. That is what stops this from
+/// being turned on by accident from anywhere else in the codebase.
+#[tauri::command]
+async fn set_action_opt_in(
+    enabled: bool,
+    acknowledged: bool,
+    state: State<'_, AppState>,
+) -> Result<actions::ActionOptIn> {
+    let db = state.db.lock().await;
+    actions::set(&db, enabled, acknowledged)
 }
 
 /* ------------------------------------------------------------------ */
@@ -3530,6 +3612,8 @@ pub fn run() {
             list_personas,
             get_active_persona,
             set_active_persona,
+            get_action_opt_in,
+            set_action_opt_in,
             get_onboarding_status,
             complete_onboarding,
             lock_status,

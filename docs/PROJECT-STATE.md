@@ -28,6 +28,7 @@
 8. [Defect history — everything found and fixed](#8-defect-history--everything-found-and-fixed)
 9. [Architecture decisions](#9-architecture-decisions)
 10. [Design invariants — the rules that must not break](#10-design-invariants--the-rules-that-must-not-break)
+10b. [Public release conditions](#10b-public-release-conditions)
 11. [Known gaps — what is not yet verified](#11-known-gaps--what-is-not-yet-verified)
 12. [Reference documents](#12-reference-documents)
 
@@ -42,17 +43,18 @@
 | **Target hardware** | 8.0 GB physical RAM, 5.72 GB usable after iGPU reservation |
 | **Hard ceiling** | ≤ 2.0 GiB resident model RAM; ≤ 3B quantized (Q4_K_M); one model in RAM at a time |
 | **Milestones** | M0–M10 complete, M9 and M10 deployed and certified |
-| **Rust tests** | **613 passed / 0 failed** (`cargo test --all`) |
-| **JS assertions** | **107 passed / 0 failed** (`node scripts/test-suite.mjs`) |
-| **Lint** | 0 warnings, 0 errors (oxlint, 19 files) |
+| **Rust tests** | **619 passed / 0 failed** (`cargo test --all`) |
+| **JS assertions** | **134 passed / 0 failed** (`node scripts/test-suite.mjs`) |
+| **Lint** | 0 warnings, 0 errors (oxlint, 20 files) |
 | **Build** | Vite production bundle clean; Rust release binary builds (21 MB) |
 | **Dependency audit** | `cargo audit` exits 0 — no known vulnerabilities in any dependency |
+| **Action opt-in** | actions are off until the user accepts the warning screen | **PASSED** | `cargo test --lib actions::` — 6 tests |
 | **Retrieval quality** | **recall@8 0.674** over 459 chunks of real documentation against a live embedding model, against 0.488 for keyword search (§7.9). The 22-chunk gate suite is now saturated at 1.000 (§7.1) |
 | **Retrieval latency** | **13.0 ms** at 25,000 chunks, end to end (§7.6) |
 | **Model latency** | cold load **409 ms**, **31.6 tok/s** (Qwen2.5-0.5B Q4_K_M) on a 2-core host (§7.7) |
 | **Voice latency** | **331 ms** text → speech, **1,058 ms** speech → text, **1,389 ms** round trip, measured against the shipping binaries (§7.5) |
 | **Security posture** | Two-domain capability broker, 0.0% BIPIA attack success rate, zero egress |
-| **Codebase** | 32,472 LOC Rust across 57 files; 8,860 LOC JS across 19 files |
+| **Codebase** | 32,770 LOC Rust across 58 files; 9,046 LOC JS across 20 files |
 
 **Current phase:** all milestones are delivered and verified. The next work is
 post-M10 hardening, the Tier 2–5 deployment progression, and the Production
@@ -960,8 +962,8 @@ milestones:
 | Category | Gate requirement | Status | Command |
 |---|---|---|---|
 | **Compilation and linting** | Oxlint 0 warnings / Vite clean build | **PASSED** | `npm run lint` · `npm run build` |
-| **Automated logic suite** | 107/107 unit assertions green | **PASSED** | `node scripts/test-suite.mjs` |
-| **Rust unit suite** | 613/613 unit tests green | **PASSED** | `cargo test --all` |
+| **Automated logic suite** | 134/134 unit assertions green | **PASSED** | `node scripts/test-suite.mjs` |
+| **Rust unit suite** | 619/619 unit tests green | **PASSED** | `cargo test --all` |
 | **Rust static analysis** | Clippy clean under `-D warnings` | **PASSED** | `cargo clippy --all-targets -- -D warnings` |
 | **Rust formatting** | `cargo fmt --check` clean | **PASSED** | `cargo fmt --all -- --check` |
 | **Dependency audit** | no known vulnerabilities in any dependency | **PASSED** | `cargo audit` — exits 0 |
@@ -980,9 +982,9 @@ milestones:
 | **Air-gap integrity** | 100% localhost `127.0.0.1` binding | **PASSED** | M10 egress verification |
 | **Native dependency closure** | 739 Debian packages, 10/10 pkg-config, 10/10 link libs, 0 dangling `.so` symlinks | **PASSED** | `scripts/setup-sysroot.sh` |
 | **Registry integrity** | Crate truncation detected by comparison against the `.crate` tarball | **PASSED** | `54b4f78` |
-| **Codebase size** | 32,472 LOC Rust (57 files), 8,860 LOC JS (19 files), 584 `#[test]` fns / 613 cases | **PASSED** | repository survey |
+| **Codebase size** | 32,770 LOC Rust (58 files), 9,046 LOC JS (20 files), 590 `#[test]` fns / 619 cases | **PASSED** | repository survey |
 | **Prompt budget** | the prompt always fits the 4,096-token window | **PASSED** | `cargo test --lib prompt::` — 11 tests |
-| **IPC contract** | every command the frontend invokes exists, and every argument matches | **PASSED** | `node scripts/check-ipc.mjs` — 82 commands registered, 64 invoked by the frontend, 20 events emitted |
+| **IPC contract** | every command the frontend invokes exists, and every argument matches | **PASSED** | `node scripts/check-ipc.mjs` — 84 commands registered, 66 invoked by the frontend, 20 events emitted |
 | **Desktop bundle, Debian** | `.deb` installs on Debian 13, application starts, engine reaches `Ready` | **PASSED** | `scripts/build-linux-bundle.sh` — 38,073,612 B, `install ok installed`, 588.7 ms cold start (§8.18) |
 | **Desktop bundle, AppImage** | `.AppImage` builds and starts with its sidecar and voice assets | **PASSED** | 137,284,088 B, window + engine `Ready` from inside the mount (§8.18) |
 | **Packaging preconditions** | icons are 8-bit, both targets ship the voice assets, the sidecar RUNPATH is rewritten, the Debian metadata declares release-independent alternatives | **PASSED** | `node scripts/test-suite.mjs` — 26 packaging assertions |
@@ -2425,6 +2427,54 @@ Supporting implementation rules that are equally non-negotiable:
 - **Reporting invariant** — `security_posture.residency_state` reports the
   actual resident GGUF filename, or "standby — no model resident".
   `src/SystemPanel.jsx` surfaces it.
+
+---
+
+## 10b. PUBLIC RELEASE CONDITIONS
+
+The plan lists five conditions for a public release (`docs/ORION-PLAN.md` §7).
+This is where each one actually stands.
+
+| Condition | Status | What it means |
+|---|---|---|
+| **LICENSE** | **MET** | Apache-2.0 at the repository root. Serina had none, which made it legally unusable. |
+| **Security policy** | **MET** | `SECURITY.md` at the repository root — where GitHub looks for it — with the reporting route, an in-scope/out-of-scope list, and what a reporter should expect in return. The threat model stays in `docs/SECURITY.md`. |
+| **Actions off by default with an explicit opt-in warning screen** | **MET** | `src-tauri/src/actions.rs` holds a global opt-in that is off on a fresh install. `src/ActionOptInScreen.jsx` is the warning screen, and the backend refuses to enable actions unless the screen was actually acknowledged. |
+| **Published hashes** | **MET** | `scripts/build-release.sh` writes `SHA256SUMS` next to the built installers, in `sha256sum` format so a user can check it with `sha256sum -c SHA256SUMS`. |
+| **Signed binaries** | **NOT MET** | Nothing is signed. A Windows installer still shows an "unknown publisher" warning, and there is no macOS notarisation. Signing needs a certificate and, on macOS, an Apple Developer ID — both are the maintainer's to obtain, not something the codebase can do for itself. |
+
+### What the action opt-in actually covers
+
+The switch is deliberately about *acting*, not about *reading*. With actions
+off, Orion can still chat, search the library and read the documents the
+user imported. What it cannot do is anything that reaches out of the app:
+
+| Gated | Not gated |
+|---|---|
+| Desktop control — launch, click, type, hotkey, focus, close | Chatting |
+| Browser navigation and summarisation | Reading imported documents |
+| Live web search, including the automatic intent detection | Library search, retrieval and import |
+| Writing a generated file to disk | Reading and triaging mail |
+| Opening a file or a folder in the OS | Personas, sessions and preferences |
+| Mailbox sync, drafting and deleting | The audit log and undo journal |
+
+Fifteen commands are gated in total. The line drawn is *does this reach
+outside Orion*: a process spawn, a network request, or a write the user did
+not explicitly ask for. Everything that only touches Orion's own database —
+importing a document, indexing it, searching it, reading mail — stays
+available, because a user who declined actions still expects Orion to be
+useful for the thing they installed it for.
+
+Two paths act *without the user clicking anything*, and both are gated
+explicitly, because they are the ones that would otherwise be invisible:
+the autonomous desktop hook in `send_message` (which launches Calculator
+and Notepad from the words in a message) and the autonomous web-search
+intent detection.
+
+Opting in does **not** weaken the broker. The tier system, the confirmation
+tickets, the path containment and the permanently-blocked tier all still
+apply afterwards. Opting in means actions may be *attempted*; it does not
+mean they are *allowed*.
 
 ---
 
