@@ -219,35 +219,38 @@ impl Embedder {
         kind: EmbedKind,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<f32>>> + Send + 'a>> {
         Box::pin(async move {
-        if text.chars().count() > MAX_EMBED_CHARS {
-            let pieces = split_for_embedding(text, MAX_EMBED_CHARS);
-            let mut acc = vec![0.0f32; EMBED_DIM];
-            for piece in &pieces {
-                let v = self.embed_one(piece, kind).await?;
-                for (a, b) in acc.iter_mut().zip(v.iter()) {
-                    *a += b;
+            if text.chars().count() > MAX_EMBED_CHARS {
+                let pieces = split_for_embedding(text, MAX_EMBED_CHARS);
+                let mut acc = vec![0.0f32; EMBED_DIM];
+                for piece in &pieces {
+                    let v = self.embed_one(piece, kind).await?;
+                    for (a, b) in acc.iter_mut().zip(v.iter()) {
+                        *a += b;
+                    }
                 }
+                return Ok(normalize(acc));
             }
-            return Ok(normalize(acc));
-        }
 
-        match self.embed_batch(std::slice::from_ref(&text.to_string()), kind).await {
-            Ok(mut v) => v.pop().ok_or_else(|| {
-                OrionError::Engine("embedding server returned nothing".into())
-            }),
-            Err(BatchError::Rejected) => {
-                if text.chars().count() <= MIN_EMBED_CHARS {
-                    return Err(OrionError::Engine(
-                        "embedding server rejected the text even at the minimum length".into(),
-                    ));
+            match self
+                .embed_batch(std::slice::from_ref(&text.to_string()), kind)
+                .await
+            {
+                Ok(mut v) => v
+                    .pop()
+                    .ok_or_else(|| OrionError::Engine("embedding server returned nothing".into())),
+                Err(BatchError::Rejected) => {
+                    if text.chars().count() <= MIN_EMBED_CHARS {
+                        return Err(OrionError::Engine(
+                            "embedding server rejected the text even at the minimum length".into(),
+                        ));
+                    }
+                    let (head, tail) = split_in_half(text);
+                    let a = self.embed_one(head, kind).await?;
+                    let b = self.embed_one(tail, kind).await?;
+                    Ok(pool(&a, &b))
                 }
-                let (head, tail) = split_in_half(text);
-                let a = self.embed_one(head, kind).await?;
-                let b = self.embed_one(tail, kind).await?;
-                Ok(pool(&a, &b))
+                Err(BatchError::Fatal(e)) => Err(e),
             }
-            Err(BatchError::Fatal(e)) => Err(e),
-        }
         })
     }
 
@@ -283,9 +286,7 @@ impl Embedder {
             .send()
             .await
             .map_err(|e| {
-                BatchError::Fatal(OrionError::Engine(format!(
-                    "embedding request failed: {e}"
-                )))
+                BatchError::Fatal(OrionError::Engine(format!("embedding request failed: {e}")))
             })?;
 
         // 5xx is the server saying "I will not encode this": for an
@@ -581,7 +582,10 @@ mod tests {
             worst_tokens <= EMBED_MAX_TOKENS,
             "worst-case text costs {worst_tokens} tokens, window allows {EMBED_MAX_TOKENS}"
         );
-        assert_eq!(EMBED_MAX_TOKENS + EMBED_RESERVED_TOKENS, EMBED_WINDOW_TOKENS);
+        assert_eq!(
+            EMBED_MAX_TOKENS + EMBED_RESERVED_TOKENS,
+            EMBED_WINDOW_TOKENS
+        );
     }
 
     #[test]
@@ -600,8 +604,14 @@ mod tests {
         let t = truncate_at_word(s, 20);
         assert!(s.starts_with(&t));
         assert!(t.chars().count() <= 20);
-        assert_eq!(t, "the quick brown fox", "the cut should land on a word boundary");
-        assert!(!t.ends_with(' '), "a word-boundary cut leaves no trailing space");
+        assert_eq!(
+            t, "the quick brown fox",
+            "the cut should land on a word boundary"
+        );
+        assert!(
+            !t.ends_with(' '),
+            "a word-boundary cut leaves no trailing space"
+        );
     }
 
     #[test]
@@ -622,7 +632,8 @@ mod tests {
 
     #[test]
     fn splitting_for_embedding_loses_nothing() {
-        let text = "first line\nsecond line\n\nthird line that is quite a lot longer than the others";
+        let text =
+            "first line\nsecond line\n\nthird line that is quite a lot longer than the others";
         let pieces = split_for_embedding(text, 20);
         assert!(pieces.len() > 1);
         let joined: String = pieces.join(" ");
@@ -635,7 +646,11 @@ mod tests {
     fn splitting_for_embedding_keeps_every_piece_within_budget() {
         let text = "word ".repeat(200);
         for piece in split_for_embedding(&text, 64) {
-            assert!(piece.chars().count() <= 64, "piece too long: {}", piece.len());
+            assert!(
+                piece.chars().count() <= 64,
+                "piece too long: {}",
+                piece.len()
+            );
         }
     }
 
@@ -653,7 +668,10 @@ mod tests {
         let b = normalize(vec![0.0, 1.0]);
         let p = pool(&a, &b);
         let len: f32 = p.iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!((len - 1.0).abs() < 1e-6, "pooled vector must be unit length");
+        assert!(
+            (len - 1.0).abs() < 1e-6,
+            "pooled vector must be unit length"
+        );
         assert!((p[0] - p[1]).abs() < 1e-6, "the pooled vector is the mean");
     }
 

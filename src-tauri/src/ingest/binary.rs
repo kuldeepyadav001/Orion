@@ -166,7 +166,13 @@ fn read_zip_entry<R: Read + std::io::Seek>(
         .by_index(index)
         .map_err(|e| OrionError::Config(format!("cannot read {name}: {e}")))?;
 
-    if !safe_entry_name(entry.name()) {
+    // zip 9 makes a name that is not valid UTF-8 an error rather than
+    // quietly mangling it. A name we cannot read exactly is a name we
+    // cannot reason about, so the entry is refused.
+    let entry_name = entry.name().map_err(|e| {
+        OrionError::Config(format!("archive contains an unreadable entry name: {e}"))
+    })?;
+    if !safe_entry_name(&entry_name) {
         return Err(OrionError::Config(
             "archive contains an unsafe entry name; refusing to read it".into(),
         ));
@@ -598,10 +604,18 @@ pub fn parse_docx_xml(xml: &str) -> Result<Vec<Block>> {
 
             Ok(Event::Text(t)) => {
                 if in_text {
-                    match t.unescape() {
-                        Ok(s) => text.push_str(&s),
+                    match text_content(&t) {
+                        Some(s) => text.push_str(&s),
                         // A bad entity in one run must not kill the document.
-                        Err(_) => continue,
+                        None => continue,
+                    }
+                }
+            }
+
+            Ok(Event::GeneralRef(r)) => {
+                if in_text {
+                    if let Some(s) = resolve_reference(&r) {
+                        text.push_str(&s);
                     }
                 }
             }
@@ -694,6 +708,31 @@ fn local_name(qname: &[u8]) -> &[u8] {
     }
 }
 
+/// The text of an XML text node.
+///
+/// quick-xml 0.38 split the old `BytesText::unescape()` in two: the text
+/// node now carries only the literal characters, and every entity
+/// reference arrives as its own `GeneralRef` event. Both are folded back
+/// together here, so the extracted text is the same as it was.
+fn text_content(t: &quick_xml::events::BytesText<'_>) -> Option<String> {
+    t.decode().ok().map(|s| s.into_owned())
+}
+
+/// Resolve an entity reference to the text it stands for.
+///
+/// `&amp;` and friends are the five predefined XML entities. `&#65;`
+/// and `&#x41;` are character references. Anything else would need a
+/// DTD to resolve, and a document that references an undefined entity is
+/// not one worth guessing about — the reference is dropped and the rest
+/// of the text is kept.
+fn resolve_reference(r: &quick_xml::events::BytesRef<'_>) -> Option<String> {
+    if let Ok(Some(c)) = r.resolve_char_ref() {
+        return Some(c.to_string());
+    }
+    let name = r.decode().ok()?;
+    quick_xml::escape::resolve_predefined_entity(&name).map(|s| s.to_string())
+}
+
 fn attr_value(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<String> {
     let want = local_name(key);
     for attr in e.attributes().flatten() {
@@ -736,8 +775,11 @@ pub fn xlsx_blocks(bytes: &[u8]) -> Result<Vec<Block>> {
             .unwrap_or_default();
 
         // Sheets are xl/worksheets/sheet1.xml, sheet2.xml, ...
+        // A name that is not valid UTF-8 is skipped rather than guessed
+        // at: it cannot be a worksheet this parser could open anyway.
         let mut sheet_paths: Vec<String> = archive
             .file_names()
+            .filter_map(|n| n.ok())
             .filter(|n| n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml"))
             .map(|n| n.to_string())
             .collect();
@@ -852,7 +894,14 @@ pub fn parse_shared_strings(xml: &str) -> Vec<String> {
             },
             Ok(Event::Text(t)) => {
                 if in_si && in_t {
-                    if let Ok(s) = t.unescape() {
+                    if let Some(s) = text_content(&t) {
+                        current.push_str(&s);
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if in_si && in_t {
+                    if let Some(s) = resolve_reference(&r) {
                         current.push_str(&s);
                     }
                 }
@@ -935,7 +984,14 @@ pub fn parse_sheet_rows(xml: &str, shared: &[String]) -> Result<Vec<Vec<String>>
 
             Ok(Event::Text(t)) => {
                 if in_value {
-                    if let Ok(s) = t.unescape() {
+                    if let Some(s) = text_content(&t) {
+                        value.push_str(&s);
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if in_value {
+                    if let Some(s) = resolve_reference(&r) {
                         value.push_str(&s);
                     }
                 }
@@ -1277,6 +1333,26 @@ mod tests {
         let xml = docx(&para("Tom &amp; Jerry &lt;tag&gt;"));
         let b = parse_docx_xml(&xml).unwrap();
         assert_eq!(b, vec![Block::Paragraph("Tom & Jerry <tag>".into())]);
+    }
+
+    #[test]
+    fn docx_character_references_are_decoded() {
+        // `&#66;` and `&#x44;` are character references rather than named
+        // entities, and they arrive the same way.
+        let xml = docx(&para("A&#66;C&#x44;E"));
+        let b = parse_docx_xml(&xml).unwrap();
+        assert_eq!(b, vec![Block::Paragraph("ABCDE".into())]);
+    }
+
+    #[test]
+    fn an_unknown_entity_does_not_lose_the_text_around_it() {
+        // A document that references an entity no DTD defines is not
+        // worth rejecting outright: the words on either side of it are
+        // still readable, and dropping the whole paragraph would lose
+        // them.
+        let xml = docx(&para("before &mystery; after"));
+        let b = parse_docx_xml(&xml).unwrap();
+        assert_eq!(b, vec![Block::Paragraph("before after".into())]);
     }
 
     #[test]
@@ -1685,7 +1761,7 @@ mod tests {
     /// on a zip *writer*, and so we can produce deliberately hostile shapes.
     fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::FileOptions<'_, '_, ()> =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for (name, data) in entries {
             use std::io::Write;

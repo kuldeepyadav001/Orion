@@ -232,7 +232,12 @@ impl PersonaKind {
 
     /// Integrate the persona directive and document tool capabilities into the active system prompt.
     pub fn enhance_prompt(&self, base_prompt: &str) -> String {
-        format!("{}\n\n{}\n\n{}", base_prompt, self.system_directive(), DOCUMENT_TOOL_DIRECTIVE)
+        format!(
+            "{}\n\n{}\n\n{}",
+            base_prompt,
+            self.system_directive(),
+            DOCUMENT_TOOL_DIRECTIVE
+        )
     }
 
     pub fn info(&self) -> PersonaInfo {
@@ -359,11 +364,17 @@ mod tests {
 
     #[test]
     fn parses_persona_variations() {
-        assert_eq!(PersonaKind::parse("developer"), Some(PersonaKind::Developer));
+        assert_eq!(
+            PersonaKind::parse("developer"),
+            Some(PersonaKind::Developer)
+        );
         assert_eq!(PersonaKind::parse("coder"), Some(PersonaKind::Developer));
         assert_eq!(PersonaKind::parse("dev"), Some(PersonaKind::Developer));
 
-        assert_eq!(PersonaKind::parse("researcher"), Some(PersonaKind::Researcher));
+        assert_eq!(
+            PersonaKind::parse("researcher"),
+            Some(PersonaKind::Researcher)
+        );
         assert_eq!(PersonaKind::parse("analyst"), Some(PersonaKind::Researcher));
 
         assert_eq!(PersonaKind::parse("creative"), Some(PersonaKind::Creative));

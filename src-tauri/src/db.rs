@@ -482,7 +482,9 @@ impl Db {
             .map_err(|e| OrionError::Db(format!("failed to query session: {e}")))?;
 
         if let Some(row) = rows.next() {
-            Ok(Some(row.map_err(|e| OrionError::Db(format!("bad session row: {e}")))?))
+            Ok(Some(row.map_err(|e| {
+                OrionError::Db(format!("bad session row: {e}"))
+            })?))
         } else {
             Ok(None)
         }
@@ -513,7 +515,10 @@ impl Db {
     pub fn clear_session_messages(&self, session_id: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn
-            .execute("DELETE FROM messages WHERE session_id = ?1", params![session_id])
+            .execute(
+                "DELETE FROM messages WHERE session_id = ?1",
+                params![session_id],
+            )
             .map_err(|e| OrionError::Db(format!("failed to clear messages: {e}")))?;
 
         self.conn
@@ -526,7 +531,11 @@ impl Db {
     }
 
     /// Automatically title a session from its first turn if it still has the default title.
-    pub fn auto_title_session(&self, session_id: &str, first_message: &str) -> Result<Option<String>> {
+    pub fn auto_title_session(
+        &self,
+        session_id: &str,
+        first_message: &str,
+    ) -> Result<Option<String>> {
         let current_title: Option<String> = self
             .conn
             .query_row(
@@ -693,7 +702,9 @@ impl Db {
             .map_err(|e| OrionError::Db(format!("failed to query email: {e}")))?;
 
         if let Some(row) = rows.next() {
-            Ok(Some(row.map_err(|e| OrionError::Db(format!("bad email row: {e}")))?))
+            Ok(Some(row.map_err(|e| {
+                OrionError::Db(format!("bad email row: {e}"))
+            })?))
         } else {
             Ok(None)
         }
@@ -731,6 +742,12 @@ impl Db {
     }
 
     /// Insert or replace an inbound email.
+    ///
+    /// The column list is the schema, so the parameters mirror it one for
+    /// one. Grouping them into a struct would mean a second place to
+    /// change when a column is added, which is the opposite of what the
+    /// database layer is for.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_email(
         &self,
         id: &str,
@@ -797,19 +814,21 @@ impl Db {
             "SELECT id, email_address, display_name, imap_host, imap_port, use_tls, status, last_synced_at FROM email_accounts"
         ).map_err(|e| OrionError::Db(e.to_string()))?;
 
-        let rows = stmt.query_map([], |r| {
-            let tls_int: i64 = r.get(5)?;
-            Ok(StoredEmailAccount {
-                id: r.get(0)?,
-                email_address: r.get(1)?,
-                display_name: r.get(2)?,
-                imap_host: r.get(3)?,
-                imap_port: r.get::<_, i64>(4)? as u16,
-                use_tls: tls_int != 0,
-                status: r.get(6)?,
-                last_synced_at: r.get(7)?,
+        let rows = stmt
+            .query_map([], |r| {
+                let tls_int: i64 = r.get(5)?;
+                Ok(StoredEmailAccount {
+                    id: r.get(0)?,
+                    email_address: r.get(1)?,
+                    display_name: r.get(2)?,
+                    imap_host: r.get(3)?,
+                    imap_port: r.get::<_, i64>(4)? as u16,
+                    use_tls: tls_int != 0,
+                    status: r.get(6)?,
+                    last_synced_at: r.get(7)?,
+                })
             })
-        }).map_err(|e| OrionError::Db(e.to_string()))?;
+            .map_err(|e| OrionError::Db(e.to_string()))?;
 
         let mut out = Vec::new();
         for row in rows {
@@ -1009,7 +1028,8 @@ mod tests {
         let s2 = db.create_session("Second chat").unwrap();
 
         db.add_message(&s1, "user", "Hello world").unwrap();
-        db.add_message(&s1, "assistant", "Hi there! How can I help?").unwrap();
+        db.add_message(&s1, "assistant", "Hi there! How can I help?")
+            .unwrap();
 
         let list = db.list_sessions().unwrap();
         assert_eq!(list.len(), 2);

@@ -231,11 +231,7 @@ pub fn build_args(model: &Path, output_wav: &Path) -> Vec<String> {
 }
 
 /// Synthesize text to WAV audio using Piper.
-pub async fn synthesize(
-    binary: &Path,
-    model: &Path,
-    text: &str,
-) -> Result<SpeechResult> {
+pub async fn synthesize(binary: &Path, model: &Path, text: &str) -> Result<SpeechResult> {
     let clean = clean_for_speech(text);
     if clean.trim().is_empty() {
         return Err(OrionError::Config("nothing to speak after cleaning".into()));
@@ -381,7 +377,12 @@ mod tests {
         let args = build_args(&model, &out);
         assert_eq!(
             args,
-            vec!["--model", "/models/voice.onnx", "--output_file", "/tmp/out.wav"]
+            vec![
+                "--model",
+                "/models/voice.onnx",
+                "--output_file",
+                "/tmp/out.wav"
+            ]
         );
     }
 }

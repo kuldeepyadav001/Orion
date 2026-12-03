@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use crate::db::Db;
 use super::domain::{Directive, Domain};
 use super::tier::{ActionKind, CapabilityTier};
 use super::{CapabilityBroker, EvaluationResult};
+use crate::db::Db;
 
 fn setup_test_broker() -> (CapabilityBroker, tempfile_guard::TempDir) {
     let tmp = std::env::temp_dir().join(format!("orion-test-{}", uuid::Uuid::new_v4()));
@@ -146,7 +146,9 @@ async fn t2_destructive_requires_ticket_and_executes_on_confirm() {
     // Evaluation requires ticket
     let eval = broker.evaluate(&user, delete_action).await.unwrap();
     let ticket_id = match eval {
-        EvaluationResult::RequiresConfirmation { ticket_id, tier, .. } => {
+        EvaluationResult::RequiresConfirmation {
+            ticket_id, tier, ..
+        } => {
             assert_eq!(tier, CapabilityTier::T2Destructive);
             ticket_id
         }

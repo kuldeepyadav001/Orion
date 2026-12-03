@@ -93,7 +93,9 @@ impl DownloadManager {
         for mut item in items {
             let path = self.models_dir.join(&item.filename);
             let exists = path.is_file()
-                && std::fs::metadata(&path).map(|m| m.len() > 1024).unwrap_or(false);
+                && std::fs::metadata(&path)
+                    .map(|m| m.len() > 1024)
+                    .unwrap_or(false);
             // A resource with a companion is only usable when both are
             // present. The voice model without its configuration aborts
             // Piper, so treating it as installed would leave the user
@@ -314,7 +316,9 @@ impl DownloadManager {
                 return Err(OrionError::Config(err));
             }
 
-            let total_size = res.content_length().unwrap_or(item.approx_size_mb * 1024 * 1024);
+            let total_size = res
+                .content_length()
+                .unwrap_or(item.approx_size_mb * 1024 * 1024);
             let mut file = tokio::fs::File::create(&part_path).await.map_err(|e| {
                 OrionError::Config(format!("failed to create destination file: {e}"))
             })?;
@@ -331,7 +335,8 @@ impl DownloadManager {
                     return Err(OrionError::Config("download cancelled".into()));
                 }
 
-                let chunk = chunk_res.map_err(|e| OrionError::Config(format!("stream error: {e}")))?;
+                let chunk =
+                    chunk_res.map_err(|e| OrionError::Config(format!("stream error: {e}")))?;
                 file.write_all(&chunk).await.map_err(|e| {
                     OrionError::Config(format!("write error while downloading: {e}"))
                 })?;
@@ -343,7 +348,8 @@ impl DownloadManager {
                     last_emit = Instant::now();
                     let elapsed_secs = start_time.elapsed().as_secs_f64().max(0.001);
                     let speed_mb_s = (downloaded as f64 / (1024.0 * 1024.0)) / elapsed_secs;
-                    let percentage = ((downloaded as f64 / total_size as f64) * 100.0).clamp(0.0, 100.0);
+                    let percentage =
+                        ((downloaded as f64 / total_size as f64) * 100.0).clamp(0.0, 100.0);
 
                     let _ = app.emit(
                         "download://progress",

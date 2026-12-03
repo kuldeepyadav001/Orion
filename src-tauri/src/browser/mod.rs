@@ -11,8 +11,8 @@
 pub mod ax;
 pub mod driver;
 
-use std::sync::Arc;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::browser::ax::AxSnapshot;
@@ -50,8 +50,7 @@ impl BrowserManager {
 
     /// Retrieve active status of the headless browser.
     pub async fn status(&self) -> BrowserStatus {
-        let binary_path = driver::find_system_browser()
-            .map(|p| p.to_string_lossy().to_string());
+        let binary_path = driver::find_system_browser().map(|p| p.to_string_lossy().to_string());
 
         let snap = self.driver.current_snapshot().await.unwrap_or(AxSnapshot {
             url: "about:blank".into(),

@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-use crate::error::{OrionError, Result};
 use super::domain::Domain;
 use super::tier::CapabilityTier;
+use crate::error::{OrionError, Result};
 
 /// Decision outcome for an evaluated capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,7 +131,9 @@ pub fn rollback_undo_entry(conn: &Connection, journal_id: &str) -> Result<PathBu
         .map_err(|e| OrionError::Db(format!("undo journal entry not found: {e}")))?;
 
     if is_undone != 0 {
-        return Err(OrionError::Security("operation has already been undone".into()));
+        return Err(OrionError::Security(
+            "operation has already been undone".into(),
+        ));
     }
 
     let target = PathBuf::from(&target_path_str);
@@ -329,7 +331,8 @@ mod tests {
         let initial_bytes = b"original text";
         std::fs::write(&tmp_file, initial_bytes).unwrap();
 
-        let id = record_undo_snapshot(&conn, "write_draft", &tmp_file, Some(initial_bytes)).unwrap();
+        let id =
+            record_undo_snapshot(&conn, "write_draft", &tmp_file, Some(initial_bytes)).unwrap();
 
         // Mutate file
         std::fs::write(&tmp_file, b"corrupted overwrite").unwrap();

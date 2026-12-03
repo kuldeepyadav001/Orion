@@ -160,12 +160,16 @@ pub fn parse_cdp_ax_tree(url: &str, title: &str, raw_nodes: &[serde_json::Value]
 }
 
 fn parse_cdp_node(node: &serde_json::Value, counter: &mut usize) -> Option<AxElement> {
-    let role = node["role"]["value"].as_str().unwrap_or("generic").to_string();
+    let role = node["role"]["value"]
+        .as_str()
+        .unwrap_or("generic")
+        .to_string();
     let name = node["name"]["value"].as_str().unwrap_or("").to_string();
     let value = node["value"]["value"].as_str().map(|s| s.to_string());
 
     // Skip ignorable generic containers with no name and no interactive role
-    let is_ignorable = (role == "generic" || role == "none" || role == "StaticText") && name.trim().is_empty();
+    let is_ignorable =
+        (role == "generic" || role == "none" || role == "StaticText") && name.trim().is_empty();
 
     let mut children = Vec::new();
     if let Some(child_ids) = node["childIds"].as_array() {

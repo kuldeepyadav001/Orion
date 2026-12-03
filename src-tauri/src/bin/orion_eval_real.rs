@@ -31,10 +31,8 @@ use std::process::ExitCode;
 use orion_lib::ingest::chunker::{chunk_blocks, ChunkConfig};
 use orion_lib::ingest::extract::extract;
 use orion_lib::ingest::Format;
-use orion_lib::rag::embed::{EmbedConfig, Embedder, EmbedKind, EMBED_DIM, EMBED_MODEL_ID};
-use orion_lib::rag::eval::{
-    indexed_text, run_questions, EvalQuestion, EvalReport, Metric, Probe,
-};
+use orion_lib::rag::embed::{EmbedConfig, EmbedKind, Embedder, EMBED_DIM, EMBED_MODEL_ID};
+use orion_lib::rag::eval::{indexed_text, run_questions, EvalQuestion, EvalReport, Metric, Probe};
 use orion_lib::rag::stats::{compare_paired, wilson_interval};
 
 const Z_95: f64 = 1.959_963_984_540_054;
@@ -118,12 +116,15 @@ fn parse_suite(text: &str) -> Result<RawSuite, String> {
                         questions.push(q);
                     }
                     // `question 12 | text here`
-                    let body = line["question ".len()..].trim();
+                    let body = line.strip_prefix("question ").unwrap_or(line).trim();
                     let (id, text) = body
                         .split_once('|')
                         .ok_or_else(|| format!("malformed question line: {line}"))?;
                     cur = Some(RawQuestion {
-                        id: id.trim().parse().map_err(|_| "bad question id".to_string())?,
+                        id: id
+                            .trim()
+                            .parse()
+                            .map_err(|_| "bad question id".to_string())?,
                         q: text.trim().to_string(),
                         anchors: Vec::new(),
                         probe: Probe::Paraphrase,
@@ -187,8 +188,8 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut corpus: Vec<String> = Vec::new();
     let mut questions = "eval/real-corpus-questions.txt".to_string();
-    let mut url = std::env::var("ORION_EVAL_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:8082".to_string());
+    let mut url =
+        std::env::var("ORION_EVAL_URL").unwrap_or_else(|_| "http://127.0.0.1:8082".to_string());
     let mut token =
         std::env::var("ORION_EVAL_TOKEN").unwrap_or_else(|_| "orion-eval-token".to_string());
     let mut k = 4usize;
@@ -255,7 +256,8 @@ fn chunk_file(path: &str, cfg: &ChunkConfig) -> Result<Vec<(i64, String)>, Strin
     } else {
         Format::Text
     };
-    let blocks = extract(format, &bytes, path).map_err(|e| format!("cannot extract {path}: {e}"))?;
+    let blocks =
+        extract(format, &bytes, path).map_err(|e| format!("cannot extract {path}: {e}"))?;
     let chunks = chunk_blocks(&blocks, cfg);
     Ok(chunks
         .into_iter()
@@ -297,7 +299,9 @@ fn main() -> ExitCode {
         args.corpus.clone()
     };
     if corpus_paths.is_empty() {
-        eprintln!("orion_eval_real: no corpus given (--corpus, or a [corpus] section in the suite file)");
+        eprintln!(
+            "orion_eval_real: no corpus given (--corpus, or a [corpus] section in the suite file)"
+        );
         return ExitCode::from(2);
     }
     // The chunk size is the one retrieval knob that is cheap to change and
@@ -392,7 +396,11 @@ fn main() -> ExitCode {
     }
 
     // --- embed -----------------------------------------------------------
-    let (host, port) = match args.url.strip_prefix("http://").and_then(|r| r.split_once(':')) {
+    let (host, port) = match args
+        .url
+        .strip_prefix("http://")
+        .and_then(|r| r.split_once(':'))
+    {
         Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(0)),
         None => {
             eprintln!("orion_eval_real: --url must be http://host:port");
@@ -452,8 +460,7 @@ fn main() -> ExitCode {
         qmap.insert(q.question.to_string(), v.clone());
     }
 
-    let doc_vectors: Vec<(i64, Vec<f32>)> =
-        docs.iter().map(|(id, _)| *id).zip(vectors.into_iter()).collect();
+    let doc_vectors: Vec<(i64, Vec<f32>)> = docs.iter().map(|(id, _)| *id).zip(vectors).collect();
     // Kept for the inspection dump: the harness takes ownership of the
     // corpus, but a failed question is only diagnosable by reading the
     // chunk that should have matched.
@@ -463,8 +470,14 @@ fn main() -> ExitCode {
     // --- score -----------------------------------------------------------
     let k = args.k;
     let variants: Vec<(&str, EvalReport)> = vec![
-        ("bm25", run_questions(&questions, k, |q, kk| harness.bm25_only(q, kk))),
-        ("dense", run_questions(&questions, k, |q, kk| harness.vector_only(q, kk))),
+        (
+            "bm25",
+            run_questions(&questions, k, |q, kk| harness.bm25_only(q, kk)),
+        ),
+        (
+            "dense",
+            run_questions(&questions, k, |q, kk| harness.vector_only(q, kk)),
+        ),
         (
             "PRODUCTION dense-first",
             run_questions(&questions, k, |q, kk| harness.dense_mixed(q, kk, 1)),
@@ -480,22 +493,27 @@ fn main() -> ExitCode {
     println!("model:          {EMBED_MODEL_ID} ({EMBED_DIM} dims, live server)");
     {
         let total: usize = corpus_texts.iter().map(|t| t.chars().count()).sum();
-        let longest = corpus_texts.iter().map(|t| t.chars().count()).max().unwrap_or(0);
+        let longest = corpus_texts
+            .iter()
+            .map(|t| t.chars().count())
+            .max()
+            .unwrap_or(0);
         let mean = if corpus_texts.is_empty() {
             0
         } else {
             total / corpus_texts.len()
         };
-        println!(
-            "corpus text:    {total} chars, mean {mean} chars/chunk, longest {longest}"
-        );
+        println!("corpus text:    {total} chars, mean {mean} chars/chunk, longest {longest}");
     }
     println!(
         "corpus:         {} chunks from {} files",
         corpus_texts.len(),
         corpus_paths.len()
     );
-    println!("questions:      {} ({} answerable)", variants[0].1.total, scored);
+    println!(
+        "questions:      {} ({} answerable)",
+        variants[0].1.total, scored
+    );
     println!("k:              {k}");
     println!();
 
@@ -580,7 +598,7 @@ fn main() -> ExitCode {
                 continue;
             }
             println!();
-            println!("Q{} [{}] {}", q.id, format!("{:?}", q.probe), q.question);
+            println!("Q{} [{:?}] {}", q.id, q.probe, q.question);
             println!("  relevant chunks ({}):", q.relevant.len());
             for r in q.relevant {
                 let text = doc_texts
@@ -600,7 +618,11 @@ fn main() -> ExitCode {
                         .find(|(did, _)| did == cid)
                         .map(|(_, t)| t.as_str())
                         .unwrap_or("<missing>");
-                    let mark = if q.relevant.contains(cid) { "HIT " } else { "    " };
+                    let mark = if q.relevant.contains(cid) {
+                        "HIT "
+                    } else {
+                        "    "
+                    };
                     println!("    {mark}#{rank} [{cid}] {}", first_lines(text, 8));
                 }
             }

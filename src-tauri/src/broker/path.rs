@@ -59,7 +59,9 @@ pub fn is_blocked_system_path(target: &Path) -> bool {
     // Check system directory roots
     #[cfg(unix)]
     {
-        let system_roots = ["/etc", "/usr", "/bin", "/sbin", "/var/run", "/dev", "/proc", "/sys"];
+        let system_roots = [
+            "/etc", "/usr", "/bin", "/sbin", "/var/run", "/dev", "/proc", "/sys",
+        ];
         for root in system_roots {
             if raw == root || raw.starts_with(&format!("{root}/")) {
                 return true;
@@ -69,7 +71,12 @@ pub fn is_blocked_system_path(target: &Path) -> bool {
 
     #[cfg(windows)]
     {
-        let win_system = ["c:\\windows", "c:\\program files", "c:\\program files (x86)", "c:\\programdata"];
+        let win_system = [
+            "c:\\windows",
+            "c:\\program files",
+            "c:\\program files (x86)",
+            "c:\\programdata",
+        ];
         for root in win_system {
             if raw.starts_with(root) {
                 return true;
@@ -106,11 +113,13 @@ pub fn resolve_beneath(base: &Path, user_path: &Path) -> Result<PathBuf> {
 
     // 1. Check null bytes
     if raw_str.contains('\0') {
-        return Err(OrionError::Security("null byte in path is forbidden".into()));
+        return Err(OrionError::Security(
+            "null byte in path is forbidden".into(),
+        ));
     }
 
     // 2. Alternate data streams on Windows (e.g. `foo.txt:hidden`)
-    if cfg!(windows) && raw_str.contains(':') && !raw_str.chars().nth(1).map_or(false, |c| c == ':') {
+    if cfg!(windows) && raw_str.contains(':') && !(raw_str.chars().nth(1) == Some(':')) {
         // Allow drive letter like `C:\`, but disallow subsequent colons (ADS)
         let rest = if raw_str.len() > 2 && raw_str.chars().nth(1) == Some(':') {
             &raw_str[2..]
@@ -118,7 +127,9 @@ pub fn resolve_beneath(base: &Path, user_path: &Path) -> Result<PathBuf> {
             &raw_str
         };
         if rest.contains(':') {
-            return Err(OrionError::Security("alternate data streams (ADS) are forbidden".into()));
+            return Err(OrionError::Security(
+                "alternate data streams (ADS) are forbidden".into(),
+            ));
         }
     }
 
@@ -144,8 +155,12 @@ pub fn resolve_beneath(base: &Path, user_path: &Path) -> Result<PathBuf> {
 
     // 5. Canonicalize the base directory to establish ground truth
     let canon_base = if base.is_dir() {
-        base.canonicalize()
-            .map_err(|e| OrionError::Security(format!("cannot canonicalize base path '{}': {e}", base.display())))?
+        base.canonicalize().map_err(|e| {
+            OrionError::Security(format!(
+                "cannot canonicalize base path '{}': {e}",
+                base.display()
+            ))
+        })?
     } else {
         base.to_path_buf()
     };
@@ -219,7 +234,10 @@ mod tests {
         let canon_temp = temp_dir.canonicalize().unwrap();
         let res = resolve_beneath(&canon_temp, Path::new("../../etc/passwd"));
         assert!(res.is_err());
-        assert!(res.unwrap_err().to_string().contains("escapes allowed root"));
+        assert!(res
+            .unwrap_err()
+            .to_string()
+            .contains("escapes allowed root"));
     }
 
     #[test]
@@ -232,7 +250,10 @@ mod tests {
 
         let res2 = resolve_beneath(&canon_temp, Path::new("app/.env"));
         assert!(res2.is_err());
-        assert!(res2.unwrap_err().to_string().contains("permanently blocked"));
+        assert!(res2
+            .unwrap_err()
+            .to_string()
+            .contains("permanently blocked"));
     }
 
     #[test]
@@ -250,6 +271,9 @@ mod tests {
         let canon_temp = temp_dir.canonicalize().unwrap();
         let res = resolve_beneath(&canon_temp, Path::new("CON.txt"));
         assert!(res.is_err());
-        assert!(res.unwrap_err().to_string().contains("reserved Windows device"));
+        assert!(res
+            .unwrap_err()
+            .to_string()
+            .contains("reserved Windows device"));
     }
 }

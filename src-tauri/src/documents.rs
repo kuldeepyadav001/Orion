@@ -524,14 +524,44 @@ pub async fn ingest_file(
 pub fn has_document_intent(q: &str) -> bool {
     let lower = q.to_lowercase();
     let keywords = [
-        "document", "documents", "doc", "docs", "pdf", "file", "files",
-        "library", "upload", "uploaded", "attachment",
-        "summarize", "summarise", "summary", "overview", "review",
-        "takeaway", "takeaways", "paper", "report", "spreadsheet",
-        "contract", "agreement", "handbook", "policy", "notes",
-        "what does this say", "what does it say", "what is this about",
-        "what is in this", "explain this", "read this", "tell me about this",
-        "key points", "main points", "findings", "table", "section",
+        "document",
+        "documents",
+        "doc",
+        "docs",
+        "pdf",
+        "file",
+        "files",
+        "library",
+        "upload",
+        "uploaded",
+        "attachment",
+        "summarize",
+        "summarise",
+        "summary",
+        "overview",
+        "review",
+        "takeaway",
+        "takeaways",
+        "paper",
+        "report",
+        "spreadsheet",
+        "contract",
+        "agreement",
+        "handbook",
+        "policy",
+        "notes",
+        "what does this say",
+        "what does it say",
+        "what is this about",
+        "what is in this",
+        "explain this",
+        "read this",
+        "tell me about this",
+        "key points",
+        "main points",
+        "findings",
+        "table",
+        "section",
     ];
     keywords.iter().any(|&k| lower.contains(k))
 }
@@ -571,9 +601,9 @@ pub async fn retrieve(
         let search_hits = store.search(question, &query_vec, SEARCH_LIMIT)?;
 
         // If normal search found hits, check if top hit meets threshold
-        let best_passes = search_hits.first().map_or(false, |best| {
-            best.top_cosine >= MIN_COSINE || best.top_bm25 >= MIN_BM25
-        });
+        let best_passes = search_hits
+            .first()
+            .is_some_and(|best| best.top_cosine >= MIN_COSINE || best.top_bm25 >= MIN_BM25);
 
         if best_passes {
             (search_hits, None)

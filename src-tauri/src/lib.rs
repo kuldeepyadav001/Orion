@@ -7,28 +7,28 @@
 //! tokens and status, never the sidecar port, the auth token, or filesystem
 //! paths. Every capability it has is an explicit `#[tauri::command]`.
 
+pub mod automation;
+pub mod broker;
+pub mod browser;
 pub mod db;
 pub mod documents;
+pub mod downloader;
+pub mod email;
 pub mod engine;
 pub mod error;
 pub mod hashing;
 pub mod ingest;
 pub mod models;
+pub mod persona;
 pub mod presence;
 pub mod profiler;
-pub mod rag;
-pub mod sidecars;
-pub mod voice;
-pub mod broker;
-pub mod persona;
-pub mod downloader;
-pub mod email;
-pub mod browser;
-pub mod search;
-pub mod automation;
 pub mod prompt;
-pub mod stepdown;
+pub mod rag;
 mod residency;
+pub mod search;
+pub mod sidecars;
+pub mod stepdown;
+pub mod voice;
 
 use std::sync::Arc;
 
@@ -38,10 +38,10 @@ use tauri_plugin_shell::process::CommandEvent;
 use tauri_plugin_shell::ShellExt;
 use tokio::sync::Mutex;
 
+use base64::Engine as _;
 use db::{Db, StoredEmail, StoredEmailSummary};
 use email::{generate_draft_reply, triage_email_content, TriageAnalysis};
 use engine::{ChatMessage, Engine, EngineConfig, EngineState, EngineStatus};
-use base64::Engine as _;
 use error::{OrionError, Result};
 use models::{ModelManager, ModelStatus};
 use profiler::{HardwareProfile, Tier, TierRecommendation};
@@ -716,17 +716,23 @@ async fn send_message(
             "initiating sequential model handoff in RAM"
         );
 
-        let _ = app.emit("engine://swapping", serde_json::json!({
-            "from": from,
-            "to": to,
-            "reason": "Sequential handoff to dedicated model architecture"
-        }));
+        let _ = app.emit(
+            "engine://swapping",
+            serde_json::json!({
+                "from": from,
+                "to": to,
+                "reason": "Sequential handoff to dedicated model architecture"
+            }),
+        );
 
         // 1. Unload current model from RAM
         state.sidecars.terminate("llama-server (chat)");
         state
             .engine
-            .set_status(EngineState::Starting, format!("Swapping to {to} model in RAM..."))
+            .set_status(
+                EngineState::Starting,
+                format!("Swapping to {to} model in RAM..."),
+            )
             .await;
 
         // 2. Wait 400 ms for OS memory release
@@ -796,7 +802,9 @@ async fn send_message(
 
     // Autonomous Desktop Action Hook (Milestone 9 JARVIS OS Execution):
     // Directly executes OS actions on the PC (Calculator, Notepad, Explorer, Terminal, Window Focus/Close)
-    if let Some(desktop_res) = automation::detect_and_execute_desktop_action(&message, &state.automation).await {
+    if let Some(desktop_res) =
+        automation::detect_and_execute_desktop_action(&message, &state.automation).await
+    {
         let direct_answer = desktop_res.direct_answer.clone();
         let emitter = app.clone();
         let session_id_clone = session_id.clone();
@@ -937,8 +945,7 @@ async fn send_message(
 
         let prompt_with_sources = format!(
             "Context from your document library:\n\n{}\n\nQuestion: {}",
-            context_block,
-            message
+            context_block, message
         );
 
         msgs.push(ChatMessage {
@@ -983,10 +990,13 @@ async fn send_message(
             content: m.content,
         }));
         let _ = app.emit("chat://citations", Vec::<rag::context::Citation>::new());
-        let _ = app.emit("chat://web_results", serde_json::json!({
-            "query": "",
-            "results": []
-        }));
+        let _ = app.emit(
+            "chat://web_results",
+            serde_json::json!({
+                "query": "",
+                "results": []
+            }),
+        );
     }
 
     let engine = state.engine.clone();
@@ -1164,10 +1174,7 @@ async fn delete_session(
 
 /// Clear all message turns in a session while keeping the session entry.
 #[tauri::command]
-async fn clear_session_messages(
-    session_id: String,
-    state: State<'_, AppState>,
-) -> Result<()> {
+async fn clear_session_messages(session_id: String, state: State<'_, AppState>) -> Result<()> {
     let db = state.db.lock().await;
     db.clear_session_messages(&session_id)
 }
@@ -1197,7 +1204,10 @@ async fn save_generated_document(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("document")
-        .replace(|c: char| !c.is_alphanumeric() && c != '.' && c != '_' && c != '-', "_");
+        .replace(
+            |c: char| !c.is_alphanumeric() && c != '.' && c != '_' && c != '-',
+            "_",
+        );
 
     let docs_dir = db::data_dir()?.join("generated_documents");
     std::fs::create_dir_all(&docs_dir)
@@ -1375,20 +1385,14 @@ async fn list_inbox_emails(
 }
 
 #[tauri::command]
-async fn get_inbox_email(
-    id: String,
-    state: State<'_, AppState>,
-) -> Result<StoredEmail> {
+async fn get_inbox_email(id: String, state: State<'_, AppState>) -> Result<StoredEmail> {
     let db = state.db.lock().await;
     db.get_email(&id)?
         .ok_or_else(|| OrionError::Db(format!("email '{id}' not found")))
 }
 
 #[tauri::command]
-async fn triage_inbox_email(
-    id: String,
-    state: State<'_, AppState>,
-) -> Result<TriageAnalysis> {
+async fn triage_inbox_email(id: String, state: State<'_, AppState>) -> Result<TriageAnalysis> {
     let email = {
         let db = state.db.lock().await;
         db.get_email(&id)?
@@ -1445,9 +1449,8 @@ async fn generate_reply_with_model(
         return None;
     }
 
-    let msgs = email::build_reply_prompt(
-        sender, sender_name, subject, body, tone, author, directive,
-    );
+    let msgs =
+        email::build_reply_prompt(sender, sender_name, subject, body, tone, author, directive);
 
     let engine = state.engine.clone();
     match engine.chat_stream(msgs, |_| {}).await {
@@ -1562,10 +1565,7 @@ async fn mark_inbox_email_read(
 }
 
 #[tauri::command]
-async fn delete_inbox_email(
-    id: String,
-    state: State<'_, AppState>,
-) -> Result<()> {
+async fn delete_inbox_email(id: String, state: State<'_, AppState>) -> Result<()> {
     let db = state.db.lock().await;
     db.delete_email(&id)
 }
@@ -1590,7 +1590,8 @@ async fn sync_user_inbox(
         "user_account",
         state.db.clone(),
         limit_val,
-    ).await?;
+    )
+    .await?;
 
     let db = state.db.lock().await;
     let _ = db.upsert_email_account(
@@ -1617,16 +1618,13 @@ async fn sync_user_inbox(
 }
 
 #[tauri::command]
-async fn import_eml_emails(
-    paths: Vec<String>,
-    state: State<'_, AppState>,
-) -> Result<usize> {
+async fn import_eml_emails(paths: Vec<String>, state: State<'_, AppState>) -> Result<usize> {
     let mut imported = 0;
     let db = state.db.lock().await;
 
     for p in paths {
         let path = std::path::PathBuf::from(&p);
-        if let Ok(_) = crate::email::sync::import_local_eml(&path, "local_archive", &db) {
+        if crate::email::sync::import_local_eml(&path, "local_archive", &db).is_ok() {
             imported += 1;
         }
     }
@@ -1738,10 +1736,7 @@ async fn desktop_snapshot(state: State<'_, AppState>) -> Result<automation::ax::
 }
 
 #[tauri::command]
-async fn desktop_launch_app(
-    app_name: String,
-    state: State<'_, AppState>,
-) -> Result<String> {
+async fn desktop_launch_app(app_name: String, state: State<'_, AppState>) -> Result<String> {
     let db = state.db.lock().await;
     let _ = db.conn().execute(
         "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
@@ -1777,14 +1772,14 @@ async fn desktop_click(
         ],
     );
     drop(db);
-    state.automation.click(&element_ref, x, y, button.as_deref()).await
+    state
+        .automation
+        .click(&element_ref, x, y, button.as_deref())
+        .await
 }
 
 #[tauri::command]
-async fn desktop_type(
-    text: String,
-    state: State<'_, AppState>,
-) -> Result<String> {
+async fn desktop_type(text: String, state: State<'_, AppState>) -> Result<String> {
     let db = state.db.lock().await;
     let _ = db.conn().execute(
         "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
@@ -1800,10 +1795,7 @@ async fn desktop_type(
 }
 
 #[tauri::command]
-async fn desktop_hotkey(
-    keys: Vec<String>,
-    state: State<'_, AppState>,
-) -> Result<String> {
+async fn desktop_hotkey(keys: Vec<String>, state: State<'_, AppState>) -> Result<String> {
     let combo = keys.join("+");
     let db = state.db.lock().await;
     let _ = db.conn().execute(
@@ -1821,10 +1813,7 @@ async fn desktop_hotkey(
 }
 
 #[tauri::command]
-async fn desktop_focus_window(
-    target: String,
-    state: State<'_, AppState>,
-) -> Result<String> {
+async fn desktop_focus_window(target: String, state: State<'_, AppState>) -> Result<String> {
     let db = state.db.lock().await;
     let _ = db.conn().execute(
         "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
@@ -1841,10 +1830,7 @@ async fn desktop_focus_window(
 }
 
 #[tauri::command]
-async fn desktop_close_window(
-    target: String,
-    state: State<'_, AppState>,
-) -> Result<String> {
+async fn desktop_close_window(target: String, state: State<'_, AppState>) -> Result<String> {
     let db = state.db.lock().await;
     let _ = db.conn().execute(
         "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
@@ -2456,7 +2442,9 @@ async fn voice_tts_status() -> Result<TtsStatus> {
     let available = binary.is_file() && model.is_some();
     Ok(TtsStatus {
         available,
-        binary: binary.is_file().then(|| binary.to_string_lossy().to_string()),
+        binary: binary
+            .is_file()
+            .then(|| binary.to_string_lossy().to_string()),
         model: model.map(|m| m.to_string_lossy().to_string()),
     })
 }
@@ -2632,18 +2620,34 @@ async fn set_active_persona(
             let to = role.label().to_string();
             tracing::info!(from = %from, to = %to, "persona toggled: swapping model in RAM");
 
-            let _ = handle.emit("engine://swapping", serde_json::json!({
-                "from": from,
-                "to": to,
-                "reason": format!("User switched active mode to {target}")
-            }));
+            let _ = handle.emit(
+                "engine://swapping",
+                serde_json::json!({
+                    "from": from,
+                    "to": to,
+                    "reason": format!("User switched active mode to {target}")
+                }),
+            );
 
             sidecars.terminate("llama-server (chat)");
-            engine.set_status(EngineState::Starting, format!("Swapping to {to} model in RAM...")).await;
+            engine
+                .set_status(
+                    EngineState::Starting,
+                    format!("Swapping to {to} model in RAM..."),
+                )
+                .await;
 
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
-            start_engine(sidecars, handle.clone(), engine.clone(), manager, tier, role).await;
+            start_engine(
+                sidecars,
+                handle.clone(),
+                engine.clone(),
+                manager,
+                tier,
+                role,
+            )
+            .await;
             if let Ok(()) = engine.wait_until_ready(ENGINE_WAIT).await {
                 let mut loaded = active_loaded.lock().await;
                 *loaded = to.clone();
@@ -2661,16 +2665,13 @@ async fn get_onboarding_status(state: State<'_, AppState>) -> Result<bool> {
     let db = state.db.lock().await;
     let completed = db
         .get_setting(persona::SETTING_KEY_ONBOARDING)?
-        .map_or(false, |v| v == "true" || v == "1");
+        .is_some_and(|v| v == "true" || v == "1");
     Ok(completed)
 }
 
 /// Complete the first-run onboarding wizard and configure initial persona.
 #[tauri::command]
-async fn complete_onboarding(
-    persona: Option<String>,
-    state: State<'_, AppState>,
-) -> Result<()> {
+async fn complete_onboarding(persona: Option<String>, state: State<'_, AppState>) -> Result<()> {
     let db = state.db.lock().await;
     if let Some(p) = persona {
         let _ = persona::set_active_persona(&db, &p)?;
@@ -2697,7 +2698,11 @@ async fn lock_status(state: State<'_, AppState>) -> Result<LockStatus> {
     let db = state.db.lock().await;
     let enabled = persona::is_lock_configured(&db)?;
     let locked = enabled && !state.is_unlocked.load(std::sync::atomic::Ordering::SeqCst);
-    let hint = if enabled { persona::get_lock_hint(&db)? } else { None };
+    let hint = if enabled {
+        persona::get_lock_hint(&db)?
+    } else {
+        None
+    };
     Ok(LockStatus {
         enabled,
         locked,
@@ -2711,7 +2716,9 @@ async fn unlock_with_passcode(passcode: String, state: State<'_, AppState>) -> R
     let db = state.db.lock().await;
     let ok = persona::verify_passcode(&db, &passcode)?;
     if ok {
-        state.is_unlocked.store(true, std::sync::atomic::Ordering::SeqCst);
+        state
+            .is_unlocked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         tracing::info!("orion unlocked successfully");
     } else {
         tracing::warn!("failed unlock attempt with incorrect passcode");
@@ -2728,20 +2735,21 @@ async fn set_master_lock(
 ) -> Result<()> {
     let db = state.db.lock().await;
     persona::set_passcode(&db, &passcode, hint.as_deref())?;
-    state.is_unlocked.store(true, std::sync::atomic::Ordering::SeqCst);
+    state
+        .is_unlocked
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
 }
 
 /// Remove master lock protection (requires current passcode for verification).
 #[tauri::command]
-async fn remove_master_lock(
-    current_passcode: String,
-    state: State<'_, AppState>,
-) -> Result<bool> {
+async fn remove_master_lock(current_passcode: String, state: State<'_, AppState>) -> Result<bool> {
     let db = state.db.lock().await;
     let removed = persona::remove_passcode(&db, &current_passcode)?;
     if removed {
-        state.is_unlocked.store(true, std::sync::atomic::Ordering::SeqCst);
+        state
+            .is_unlocked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     Ok(removed)
 }
@@ -2751,7 +2759,9 @@ async fn remove_master_lock(
 async fn lock_app_now(state: State<'_, AppState>) -> Result<()> {
     let db = state.db.lock().await;
     if persona::is_lock_configured(&db)? {
-        state.is_unlocked.store(false, std::sync::atomic::Ordering::SeqCst);
+        state
+            .is_unlocked
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         tracing::info!("orion manually locked");
     }
     Ok(())
@@ -2784,7 +2794,8 @@ async fn security_posture(state: State<'_, AppState>) -> Result<SecurityPosture>
             broker::list_recent_audits(db.conn(), 500).unwrap_or_default(),
         )
     };
-    let is_locked = pin_lock_configured && !state.is_unlocked.load(std::sync::atomic::Ordering::SeqCst);
+    let is_locked =
+        pin_lock_configured && !state.is_unlocked.load(std::sync::atomic::Ordering::SeqCst);
 
     // Report what is *actually* resident, not the last label that was
     // written. The label drifted out of sync with the loaded GGUF, so the
@@ -3626,7 +3637,9 @@ mod bundling_tests {
     #[test]
     fn dev_layout_probes_binaries_next_to_executable() {
         let candidates = bundled_libraries_candidates(
-            Some(PathBuf::from("/home/user/Orion/src-tauri/target/debug/orion")),
+            Some(PathBuf::from(
+                "/home/user/Orion/src-tauri/target/debug/orion",
+            )),
             None,
             "Orion",
             "orion",

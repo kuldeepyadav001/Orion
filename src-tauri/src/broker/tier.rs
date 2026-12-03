@@ -107,7 +107,11 @@ pub enum ActionKind {
     /// Launch an OS application or utility (M9).
     DesktopLaunchApp { app_name: String },
     /// Click an element in the OS accessibility tree or desktop coordinates (M9).
-    DesktopClick { element_ref: String, x: Option<i32>, y: Option<i32> },
+    DesktopClick {
+        element_ref: String,
+        x: Option<i32>,
+        y: Option<i32>,
+    },
     /// Type text into an OS UI element or active window (M9).
     DesktopType { text: String },
     /// Send an OS keyboard shortcut or hotkey sequence (M9).
@@ -173,9 +177,7 @@ impl ActionKind {
             | Self::DesktopClick { .. }
             | Self::DesktopType { .. }
             | Self::DesktopHotkey { .. } => CapabilityTier::T2Destructive,
-            Self::ExecuteCommand { .. } | Self::NetworkRequest { .. } => {
-                CapabilityTier::T3System
-            }
+            Self::ExecuteCommand { .. } | Self::NetworkRequest { .. } => CapabilityTier::T3System,
             Self::ModifyOrionConfig { .. }
             | Self::AccessCredentials { .. }
             | Self::AccessSystemPath { .. } => CapabilityTier::Blocked,
@@ -195,7 +197,10 @@ impl ActionKind {
                 format!("Rename '{}' to '{}'?", from.display(), to.display())
             }
             Self::ExecuteCommand { program, args } => {
-                format!("Run external process '{}' with arguments {:?}?", program, args)
+                format!(
+                    "Run external process '{}' with arguments {:?}?",
+                    program, args
+                )
             }
             Self::NetworkRequest { url, method } => {
                 format!("Send outbound {method} request to '{url}'?")
@@ -216,10 +221,13 @@ impl ActionKind {
                 format!("Allow mouse click on desktop element '{element_ref}'?")
             }
             Self::DesktopType { .. } => {
-                format!("Allow entering text into the active desktop window?")
+                "Allow entering text into the active desktop window?".to_string()
             }
             Self::DesktopHotkey { keys } => {
-                format!("Allow sending hotkey [{}] to the active desktop window?", keys.join("+"))
+                format!(
+                    "Allow sending hotkey [{}] to the active desktop window?",
+                    keys.join("+")
+                )
             }
             _ => format!("Authorize action on '{}'?", self.target_summary()),
         }

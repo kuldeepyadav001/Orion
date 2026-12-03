@@ -40,7 +40,12 @@ pub fn find_system_browser() -> Option<PathBuf> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let names = ["google-chrome", "chromium", "chromium-browser", "google-chrome-stable"];
+        let names = [
+            "google-chrome",
+            "chromium",
+            "chromium-browser",
+            "google-chrome-stable",
+        ];
         for name in &names {
             if let Ok(output) = std::process::Command::new("which").arg(name).output() {
                 if output.status.success() {
@@ -140,7 +145,8 @@ impl BrowserDriver {
                 url: "about:blank".into(),
                 title: "No Active Page".into(),
                 interactive_refs: Vec::new(),
-                semantic_tree_text: "[Page: No Active Page | URL: about:blank]\nNo document loaded.\n".into(),
+                semantic_tree_text:
+                    "[Page: No Active Page | URL: about:blank]\nNo document loaded.\n".into(),
             });
         }
         self.navigate(&url).await
@@ -252,7 +258,13 @@ fn convert_html_to_ax_nodes(html: &str) -> Vec<serde_json::Value> {
             }
         }
 
-        for container in ["<article", "<main", "<section", "<div id=\"root\"", "<div id=\"__next\""] {
+        for container in [
+            "<article",
+            "<main",
+            "<section",
+            "<div id=\"root\"",
+            "<div id=\"__next\"",
+        ] {
             if let Some(start) = lower.find(container) {
                 let text_start = match html[start..].find('>') {
                     Some(gt) => start + gt + 1,

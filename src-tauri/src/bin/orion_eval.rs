@@ -40,7 +40,7 @@
 use std::collections::HashMap;
 use std::process::ExitCode;
 
-use orion_lib::rag::embed::{EmbedConfig, Embedder, EmbedKind, EMBED_DIM, EMBED_MODEL_ID};
+use orion_lib::rag::embed::{EmbedConfig, EmbedKind, Embedder, EMBED_DIM, EMBED_MODEL_ID};
 use orion_lib::rag::eval::{corpus_docs, questions, run_eval, EvalReport, Metric, Probe};
 use orion_lib::rag::stats::{compare_paired, wilson_interval};
 
@@ -56,8 +56,8 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut url = std::env::var("ORION_EVAL_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:8082".to_string());
+    let mut url =
+        std::env::var("ORION_EVAL_URL").unwrap_or_else(|_| "http://127.0.0.1:8082".to_string());
     let mut token =
         std::env::var("ORION_EVAL_TOKEN").unwrap_or_else(|_| "orion-eval-token".to_string());
     let mut k = 4usize;
@@ -251,9 +251,9 @@ fn main() -> ExitCode {
     }
 
     // --- build the harness and score ------------------------------------
-    let doc_vectors: Vec<(i64, Vec<f32>)> =
-        docs.iter().map(|(id, _)| *id).zip(vectors.into_iter()).collect();
-    let harness = orion_lib::rag::eval::Harness::from_vectors(docs, doc_vectors, qmap, args.use_headings);
+    let doc_vectors: Vec<(i64, Vec<f32>)> = docs.iter().map(|(id, _)| *id).zip(vectors).collect();
+    let harness =
+        orion_lib::rag::eval::Harness::from_vectors(docs, doc_vectors, qmap, args.use_headings);
 
     let missing = harness.missing_query_vectors(qs);
     if !missing.is_empty() {
@@ -307,7 +307,11 @@ fn main() -> ExitCode {
     println!("k:              {k}");
     println!(
         "heading trail:  {}",
-        if args.use_headings { "on" } else { "OFF (ablation)" }
+        if args.use_headings {
+            "on"
+        } else {
+            "OFF (ablation)"
+        }
     );
     println!();
 
@@ -321,8 +325,8 @@ fn main() -> ExitCode {
     // --- headline table ---------------------------------------------------
     println!("=== headline ===");
     println!(
-        "{:<46} {:>8} {:>8} {:>10}  {}",
-        "strategy", "recall", "MRR", "precision", "recall 95% CI"
+        "{:<46} {:>8} {:>8} {:>10}  recall 95% CI",
+        "strategy", "recall", "MRR", "precision"
     );
     for (name, r) in &variants {
         let (lo, hi) = recall_ci(r);

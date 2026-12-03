@@ -43,8 +43,11 @@ jobs:
             libwebkit2gtk-4.1-dev libappindicator3-dev \
             librsvg2-dev patchelf libssl-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      # The version comes from rust-toolchain.toml at the repo root, so the
+      # toolchain that CI checks with is the one the project declares.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
@@ -64,18 +67,26 @@ jobs:
 
       - name: Clippy
         working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Test
         working-directory: src-tauri
-        run: cargo test --all
+        run: cargo test --all --locked
 
   audit:
     name: Security — dependency audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      # cargo-audit has no --locked of its own, so make the lockfile's
+      # freshness an explicit gate instead: --locked fails if Cargo.toml and
+      # Cargo.lock have drifted apart, rather than quietly re-resolving.
+      - name: Lockfile is up to date
+        working-directory: src-tauri
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - name: cargo-audit
         run: |
           cargo install cargo-audit --locked

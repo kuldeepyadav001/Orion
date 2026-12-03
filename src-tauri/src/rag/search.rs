@@ -150,8 +150,7 @@ pub fn dense_first_order(
         return Vec::new();
     }
 
-    let vector_ids: std::collections::HashSet<i64> =
-        vectors.iter().map(|r| r.chunk_id).collect();
+    let vector_ids: std::collections::HashSet<i64> = vectors.iter().map(|r| r.chunk_id).collect();
     let lexical_ids: std::collections::HashSet<i64> = bm25.iter().map(|r| r.chunk_id).collect();
 
     // A chunk both retrievers found is the strongest signal there is.
@@ -496,9 +495,7 @@ pub fn vector_rank(query: &[f32], corpus: &[(i64, Vec<f32>)], limit: usize) -> V
     // cosine similarity.
     let q = crate::rag::embed::normalize(query.to_vec());
     top_k_by_score(
-        corpus
-            .iter()
-            .map(|(id, v)| (*id, dot_normalized(&q, v))),
+        corpus.iter().map(|(id, v)| (*id, dot_normalized(&q, v))),
         limit,
     )
 }
@@ -537,7 +534,11 @@ mod tests {
         let vectors = ranked(&[1, 2, 3]);
         let out = dense_first_order(&bm25, &vectors, 4, 1);
         let ids: Vec<i64> = out.iter().map(|(id, _, _)| *id).collect();
-        assert_eq!(ids, vec![1, 2, 3, 10], "semantic leads, one lexical slot follows");
+        assert_eq!(
+            ids,
+            vec![1, 2, 3, 10],
+            "semantic leads, one lexical slot follows"
+        );
     }
 
     #[test]
@@ -615,7 +616,7 @@ mod tests {
     #[test]
     fn top_k_keeps_the_best_candidates_and_orders_them() {
         let candidates = vec![(1i64, 0.1f32), (2, 0.9), (3, 0.5), (4, 0.7), (5, 0.2)];
-        let top = top_k_by_score(candidates.into_iter(), 3);
+        let top = top_k_by_score(candidates, 3);
         let ids: Vec<i64> = top.iter().map(|r| r.chunk_id).collect();
         assert_eq!(ids, vec![2, 4, 3], "best first, and only the best three");
         assert_eq!(top[0].rank, 0);
@@ -630,15 +631,15 @@ mod tests {
 
     #[test]
     fn top_k_drops_non_positive_scores() {
-        let top = top_k_by_score(vec![(1i64, 0.0f32), (2, -0.5), (3, 0.2)].into_iter(), 5);
+        let top = top_k_by_score(vec![(1i64, 0.0f32), (2, -0.5), (3, 0.2)], 5);
         let ids: Vec<i64> = top.iter().map(|r| r.chunk_id).collect();
         assert_eq!(ids, vec![3]);
     }
 
     #[test]
     fn top_k_breaks_ties_deterministically() {
-        let a = top_k_by_score(vec![(9i64, 0.5f32), (2, 0.5), (5, 0.5)].into_iter(), 2);
-        let b = top_k_by_score(vec![(5i64, 0.5f32), (9, 0.5), (2, 0.5)].into_iter(), 2);
+        let a = top_k_by_score(vec![(9i64, 0.5f32), (2, 0.5), (5, 0.5)], 2);
+        let b = top_k_by_score(vec![(5i64, 0.5f32), (9, 0.5), (2, 0.5)], 2);
         let ids_a: Vec<i64> = a.iter().map(|r| r.chunk_id).collect();
         let ids_b: Vec<i64> = b.iter().map(|r| r.chunk_id).collect();
         assert_eq!(ids_a, ids_b, "the same input must give the same output");

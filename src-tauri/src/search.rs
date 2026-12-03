@@ -6,8 +6,8 @@
 //! 2. Low Latency: Direct HTTP query to DuckDuckGo HTML / Wikipedia, parsing in 250–400 ms.
 //! 3. Grounded Factual Context: Injects clean search snippets directly into local LLM prompt.
 
-use serde::{Deserialize, Serialize};
 use crate::error::Result;
+use serde::{Deserialize, Serialize};
 
 /// A single structured web search finding.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,7 +101,11 @@ pub fn detect_search_intent(message: &str) -> Option<String> {
     if raw.starts_with("[web_search]") {
         let q = raw.trim_start_matches("[web_search]").trim();
         let cleaned = clean_query_noise(q);
-        return if cleaned.is_empty() { None } else { Some(cleaned) };
+        return if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        };
     }
 
     let lower = raw.to_ascii_lowercase();
@@ -242,7 +246,11 @@ pub async fn perform_web_search(query: &str, limit: usize) -> Result<Vec<SearchR
                             let snippet = s_arr[i].as_str().unwrap_or("").to_string();
                             let url = u_arr[i].as_str().unwrap_or("").to_string();
                             if !title.is_empty() && !url.is_empty() {
-                                results.push(SearchResult { title, url, snippet });
+                                results.push(SearchResult {
+                                    title,
+                                    url,
+                                    snippet,
+                                });
                             }
                         }
                         if !results.is_empty() {
@@ -453,7 +461,9 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(val) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16) {
+            if let Ok(val) =
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+            {
                 out.push(val);
                 i += 3;
                 continue;
@@ -468,7 +478,6 @@ fn percent_decode(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).to_string()
 }
-
 
 #[cfg(test)]
 mod tests {

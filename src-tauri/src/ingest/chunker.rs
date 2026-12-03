@@ -723,7 +723,10 @@ mod tests {
         // Nothing was lost.
         let rejoined: String = c.iter().map(|x| x.body.clone()).collect();
         for i in 0..120 {
-            assert!(rejoined.contains(&format!("cell-{i:03}")), "cell {i} was lost");
+            assert!(
+                rejoined.contains(&format!("cell-{i:03}")),
+                "cell {i} was lost"
+            );
         }
     }
 
@@ -733,10 +736,7 @@ mod tests {
         let rows: Vec<String> = (0..8)
             .map(|i| format!("| Tier {i} | Qwen3 4B Q4_K_M | 3.0 GiB | 45 tok/s |"))
             .collect();
-        let blocks: Vec<Block> = rows
-            .iter()
-            .map(|r| Block::TableRow(r.clone()))
-            .collect();
+        let blocks: Vec<Block> = rows.iter().map(|r| Block::TableRow(r.clone())).collect();
         let c = chunk_blocks(&blocks, &ChunkConfig::default());
         assert_eq!(c.len(), 1, "a small table must not be scattered");
         for i in 0..8 {
@@ -749,10 +749,7 @@ mod tests {
         let rows: Vec<String> = (0..6)
             .map(|i| format!("| Row {i} | some reasonably long cell value here |"))
             .collect();
-        let blocks: Vec<Block> = rows
-            .iter()
-            .map(|r| Block::TableRow(r.clone()))
-            .collect();
+        let blocks: Vec<Block> = rows.iter().map(|r| Block::TableRow(r.clone())).collect();
         let c = chunk_blocks(&blocks, &ChunkConfig::default());
         for chunk in &c {
             for line in chunk.body.lines() {

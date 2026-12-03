@@ -8,11 +8,11 @@
 pub mod ax;
 pub mod driver;
 
-use std::sync::Arc;
-use tokio::sync::Mutex;
-use crate::error::Result;
 use self::ax::OsSnapshot;
 use self::driver::OsDriver;
+use crate::error::Result;
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 /// State coordinator for OS desktop UI automation.
 pub struct OsAutomationManager {
@@ -58,7 +58,13 @@ impl OsAutomationManager {
     }
 
     /// Clicks on an OS accessibility element or desktop coordinates.
-    pub async fn click(&self, element_ref: &str, x: Option<i32>, y: Option<i32>, button: Option<&str>) -> Result<String> {
+    pub async fn click(
+        &self,
+        element_ref: &str,
+        x: Option<i32>,
+        y: Option<i32>,
+        button: Option<&str>,
+    ) -> Result<String> {
         let btn = button.unwrap_or("left");
 
         // If coordinates provided, click directly
@@ -111,7 +117,10 @@ impl OsAutomationManager {
                     results.push(self.send_hotkey(&keys).await?);
                 }
                 DesktopActionStep::Click { element_ref, x, y } => {
-                    results.push(self.click(element_ref.as_deref().unwrap_or("@d1"), x, y, None).await?);
+                    results.push(
+                        self.click(element_ref.as_deref().unwrap_or("@d1"), x, y, None)
+                            .await?,
+                    );
                 }
                 DesktopActionStep::Wait { ms } => {
                     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
@@ -130,13 +139,29 @@ impl OsAutomationManager {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type")]
 pub enum DesktopActionStep {
-    Launch { app: String },
-    Focus { target: String },
-    Type { text: String },
-    Hotkey { keys: Vec<String> },
-    Click { element_ref: Option<String>, x: Option<i32>, y: Option<i32> },
-    Wait { ms: u64 },
-    Close { target: String },
+    Launch {
+        app: String,
+    },
+    Focus {
+        target: String,
+    },
+    Type {
+        text: String,
+    },
+    Hotkey {
+        keys: Vec<String>,
+    },
+    Click {
+        element_ref: Option<String>,
+        x: Option<i32>,
+        y: Option<i32>,
+    },
+    Wait {
+        ms: u64,
+    },
+    Close {
+        target: String,
+    },
 }
 
 /// Result of an autonomous desktop action executed directly on the OS.
@@ -151,8 +176,7 @@ pub struct AutonomousDesktopResult {
 /// Evaluates basic arithmetic expressions like "45 * 128" or "100 + 25".
 pub fn evaluate_simple_math(text: &str) -> Option<(f64, String, String)> {
     let clean = text
-        .replace('x', "*")
-        .replace('X', "*")
+        .replace(['x', 'X'], "*")
         .replace('÷', "/")
         .replace(',', "");
 
@@ -291,13 +315,17 @@ pub async fn detect_and_execute_desktop_action(
             executed: true,
             action_type: "calculator".into(),
             description: "Launched Calculator on your desktop.".into(),
-            direct_answer: "I have opened **Calculator** on your screen ready for your calculations.".into(),
+            direct_answer:
+                "I have opened **Calculator** on your screen ready for your calculations.".into(),
         });
     }
 
     // 3. Notepad & Notes
     if (contains_word(&lower, "notepad") || contains_word(&lower, "notes"))
-        && (lower.contains("open") || lower.contains("launch") || lower.contains("write") || lower.contains("paste"))
+        && (lower.contains("open")
+            || lower.contains("launch")
+            || lower.contains("write")
+            || lower.contains("paste"))
     {
         let _ = manager.launch_app("notepad").await;
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -346,7 +374,11 @@ pub async fn detect_and_execute_desktop_action(
         || contains_word(&lower, "downloads")
         || contains_word(&lower, "this pc")
         || contains_word(&lower, "my computer"))
-        && (lower.contains("open") || lower.contains("launch") || lower.contains("browse") || lower.contains("show") || lower.contains("start"))
+        && (lower.contains("open")
+            || lower.contains("launch")
+            || lower.contains("browse")
+            || lower.contains("show")
+            || lower.contains("start"))
     {
         let _ = manager.launch_app("explorer").await;
         return Some(AutonomousDesktopResult {
@@ -374,7 +406,9 @@ pub async fn detect_and_execute_desktop_action(
     }
 
     // 6. VS Code
-    if (contains_word(&lower, "vscode") || contains_word(&lower, "vs code") || contains_word(&lower, "code editor"))
+    if (contains_word(&lower, "vscode")
+        || contains_word(&lower, "vs code")
+        || contains_word(&lower, "code editor"))
         && (lower.contains("open") || lower.contains("launch"))
     {
         let _ = manager.launch_app("code").await;
@@ -387,7 +421,11 @@ pub async fn detect_and_execute_desktop_action(
     }
 
     // 7. Generic "open <app>" or "launch <app>" handler for any desktop program
-    if lower.starts_with("open ") || lower.starts_with("launch ") || lower.starts_with("start ") || lower.starts_with("run ") {
+    if lower.starts_with("open ")
+        || lower.starts_with("launch ")
+        || lower.starts_with("start ")
+        || lower.starts_with("run ")
+    {
         let app_name = lower
             .trim_start_matches("open ")
             .trim_start_matches("launch ")
@@ -395,7 +433,11 @@ pub async fn detect_and_execute_desktop_action(
             .trim_start_matches("run ")
             .trim();
 
-        if !app_name.is_empty() && app_name.len() < 35 && !app_name.contains("http") && !app_name.contains("www.") {
+        if !app_name.is_empty()
+            && app_name.len() < 35
+            && !app_name.contains("http")
+            && !app_name.contains("www.")
+        {
             let _ = manager.launch_app(app_name).await;
             return Some(AutonomousDesktopResult {
                 executed: true,

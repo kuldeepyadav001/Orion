@@ -26,7 +26,7 @@
 //! touches the user's real library.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use orion_lib::db::Db;
@@ -64,16 +64,68 @@ impl Rng {
 /// Vocabulary chosen so that the text is compressible by FTS5 but not
 /// degenerate: real documents are English with repeated terms of art.
 const WORDS: &[&str] = &[
-    "annual", "leave", "accrual", "policy", "employee", "contract", "termination",
-    "notice", "period", "salary", "expenses", "travel", "reimbursement", "invoice",
-    "confidential", "security", "incident", "response", "audit", "compliance",
-    "deployment", "pipeline", "release", "rollback", "migration", "database",
-    "index", "latency", "throughput", "monitoring", "alert", "threshold",
-    "customer", "support", "warranty", "liability", "insurance", "renewal",
-    "supplier", "procurement", "purchase", "order", "delivery", "warehouse",
-    "research", "methodology", "results", "analysis", "discussion", "appendix",
-    "quarterly", "revenue", "margin", "forecast", "budget", "headcount",
-    "onboarding", "offboarding", "payroll", "benefits", "pension", "equity",
+    "annual",
+    "leave",
+    "accrual",
+    "policy",
+    "employee",
+    "contract",
+    "termination",
+    "notice",
+    "period",
+    "salary",
+    "expenses",
+    "travel",
+    "reimbursement",
+    "invoice",
+    "confidential",
+    "security",
+    "incident",
+    "response",
+    "audit",
+    "compliance",
+    "deployment",
+    "pipeline",
+    "release",
+    "rollback",
+    "migration",
+    "database",
+    "index",
+    "latency",
+    "throughput",
+    "monitoring",
+    "alert",
+    "threshold",
+    "customer",
+    "support",
+    "warranty",
+    "liability",
+    "insurance",
+    "renewal",
+    "supplier",
+    "procurement",
+    "purchase",
+    "order",
+    "delivery",
+    "warehouse",
+    "research",
+    "methodology",
+    "results",
+    "analysis",
+    "discussion",
+    "appendix",
+    "quarterly",
+    "revenue",
+    "margin",
+    "forecast",
+    "budget",
+    "headcount",
+    "onboarding",
+    "offboarding",
+    "payroll",
+    "benefits",
+    "pension",
+    "equity",
 ];
 
 const SENTENCES: &[&str] = &[
@@ -107,7 +159,9 @@ fn build_corpus(total_chunks: usize, chunk_size: usize) -> Corpus {
     // chunks are more like each other than like anything else.
     let mut doc_vectors: HashMap<usize, Vec<f32>> = HashMap::new();
     for d in 0..doc_count {
-        let v: Vec<f32> = (0..EMBED_DIM).map(|_| rng.next_u64() as f32 / u64::MAX as f32).collect();
+        let v: Vec<f32> = (0..EMBED_DIM)
+            .map(|_| rng.next_u64() as f32 / u64::MAX as f32)
+            .collect();
         doc_vectors.insert(d, normalize(v));
     }
 
@@ -234,7 +288,7 @@ fn rss_kib() -> u64 {
 /* Cold start: the phases that do not need a window                   */
 /* ------------------------------------------------------------------ */
 
-fn measure_cold_start(path: &PathBuf) {
+fn measure_cold_start(path: &Path) {
     println!("=== cold start: headless phases ===");
 
     // Runtime init is measured by the application itself: `run()` records
@@ -280,9 +334,7 @@ fn measure_cold_start(path: &PathBuf) {
         profile.cpu_cores
     );
 
-    println!(
-        "  tray and hotkey, window show: NOT MEASURED — these need a desktop session."
-    );
+    println!("  tray and hotkey, window show: NOT MEASURED — these need a desktop session.");
     let _ = std::fs::remove_file(&fresh);
     println!();
 }
@@ -473,7 +525,9 @@ fn main() {
                     .unwrap_or(20);
             }
             "-h" | "--help" => {
-                println!("usage: orion_bench [--chunks 1000,10000] [--queries 40] [--chunk-size 20]");
+                println!(
+                    "usage: orion_bench [--chunks 1000,10000] [--queries 40] [--chunk-size 20]"
+                );
                 return;
             }
             other => eprintln!("orion_bench: ignoring unknown argument {other}"),
@@ -482,7 +536,13 @@ fn main() {
     }
 
     println!("Orion retrieval benchmark");
-    println!("host: {} cores, {} MiB RSS", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0), rss_kib() / 1024);
+    println!(
+        "host: {} cores, {} MiB RSS",
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(0),
+        rss_kib() / 1024
+    );
     println!();
 
     let dir = PathBuf::from("/tmp/orion-bench-cold");

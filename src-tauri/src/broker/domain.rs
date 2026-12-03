@@ -51,18 +51,11 @@ pub enum DomainSource {
     /// Internal app event (e.g. idle watchdog timer, startup sweep).
     SystemInternal,
     /// Ingested document chunk retrieved via RAG search.
-    DocumentChunk {
-        doc_id: String,
-        doc_name: String,
-    },
+    DocumentChunk { doc_id: String, doc_name: String },
     /// External email body retrieved via IMAP (M7).
-    EmailBody {
-        sender: String,
-    },
+    EmailBody { sender: String },
     /// External webpage scraped or snapshotted via browser (M8).
-    WebPage {
-        url: String,
-    },
+    WebPage { url: String },
 }
 
 impl DomainSource {

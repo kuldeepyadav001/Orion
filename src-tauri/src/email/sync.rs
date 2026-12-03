@@ -5,9 +5,9 @@
 //! 2. Domain::Untrusted quarantine: Every inbound email body is sanitized through `sanitize_email_body`.
 //! 3. Resilient ingestion: Handles live IMAP over TLS as well as offline `.eml` file imports.
 
+use futures_util::StreamExt;
 use std::path::Path;
 use std::sync::Arc;
-use futures_util::StreamExt;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
@@ -146,9 +146,13 @@ pub fn process_and_store_email_bytes(
 
 /// Import a local .eml or RFC822 file into Orion's sovereign quarantine.
 pub fn import_local_eml(path: &Path, account_id: &str, db: &Db) -> Result<String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| OrionError::Config(format!("Cannot read email file {}: {e}", path.display())))?;
-    let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("email.eml");
+    let bytes = std::fs::read(path).map_err(|e| {
+        OrionError::Config(format!("Cannot read email file {}: {e}", path.display()))
+    })?;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("email.eml");
     process_and_store_email_bytes(&bytes, account_id, filename, db)
 }
 
@@ -170,10 +174,9 @@ pub async fn sync_inbox_via_imap(
         .build()
         .map_err(|e| OrionError::Engine(format!("TLS initialization error: {e}")))?;
     let tokio_tls = tokio_native_tls::TlsConnector::from(tls);
-    let tls_stream = tokio_tls
-        .connect(&config.host, tcp)
-        .await
-        .map_err(|e| OrionError::Engine(format!("TLS handshake with {} failed: {e}", config.host)))?;
+    let tls_stream = tokio_tls.connect(&config.host, tcp).await.map_err(|e| {
+        OrionError::Engine(format!("TLS handshake with {} failed: {e}", config.host))
+    })?;
 
     // 3. Connect IMAP client and authenticate
     let client = async_imap::Client::new(tls_stream);
@@ -215,7 +218,14 @@ pub async fn sync_inbox_via_imap(
                 if let Some(body_bytes) = msg.body() {
                     let db_lock = db.lock().await;
                     let source_label = format!("imap:{}", uid);
-                    if let Ok(_) = process_and_store_email_bytes(body_bytes, account_id, &source_label, &db_lock) {
+                    if process_and_store_email_bytes(
+                        body_bytes,
+                        account_id,
+                        &source_label,
+                        &db_lock,
+                    )
+                    .is_ok()
+                    {
                         ingested_count += 1;
                     }
                 }
@@ -223,6 +233,9 @@ pub async fn sync_inbox_via_imap(
         }
     }
 
-    session.logout().await.map_err(|e| OrionError::Engine(e.to_string()))?;
+    session
+        .logout()
+        .await
+        .map_err(|e| OrionError::Engine(e.to_string()))?;
     Ok(ingested_count)
 }

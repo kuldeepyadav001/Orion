@@ -541,7 +541,7 @@ where
             reciprocal_rank: rr,
             precision,
             retrieved: got,
-            hit_positions: hit_positions,
+            hit_positions,
         });
 
         recall_sum += recall;
@@ -752,13 +752,10 @@ impl Harness {
         let qv = self.query_vector(q);
         let vc = vector_rank(&qv, &self.vectors, 40);
 
-        reciprocal_rank_fusion(
-            &[("bm25", bm, w_bm25), ("vector", vc, w_vector)],
-            k,
-        )
-        .into_iter()
-        .map(|(id, _, _)| id)
-        .collect()
+        reciprocal_rank_fusion(&[("bm25", bm, w_bm25), ("vector", vc, w_vector)], k)
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect()
     }
 
     /// The current production configuration.

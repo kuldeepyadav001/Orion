@@ -1,0 +1,12 @@
+# Pin the Rust toolchain for the whole repository.
+#
+# CI used to say `dtolnay/rust-toolchain@stable`, which floats: every new
+# rustfmt and clippy release changes the verdict, so a contributor's green
+# build can go red overnight with no code change at all. That is exactly
+# what happened — the format gate drifted 168 hunks out of date and the
+# clippy gate collected 14 new findings.
+#
+# Pinning means the version that CI checks is the version that runs.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

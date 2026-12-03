@@ -461,7 +461,7 @@ impl<'a> RagStore<'a> {
             scored.push((id, crate::rag::search::dot_normalized_le_bytes(&q, bytes)));
         }
 
-        Ok(crate::rag::search::top_k_by_score(scored.into_iter(), limit))
+        Ok(crate::rag::search::top_k_by_score(scored, limit))
     }
 
     /// Hybrid search. `query_vec` is the embedded question; `query` is its
@@ -962,7 +962,10 @@ mod tests {
         let d = doc(
             "doc-q",
             "q.md",
-            vec![chunk(0, "the near document body", ""), chunk(1, "the far document body", "")],
+            vec![
+                chunk(0, "the near document body", ""),
+                chunk(1, "the far document body", ""),
+            ],
         );
         store
             .upsert_document(&d, &[near.clone(), far.clone()])

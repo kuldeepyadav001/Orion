@@ -42,19 +42,25 @@ Thumbs.db
 *.log
 npm-debug.log*
 
-# Cargo.lock for the app crate.
+# Cargo.lock IS committed (see src-tauri/Cargo.lock).
 #
-# Deliberately NOT committed. It was added by accident in the M1 merge, from a
-# Linux sandbox build, and immediately collided with the lockfile on a
-# contributor's Windows machine ("untracked working tree files would be
-# overwritten by merge").
+# It was previously ignored, on the stated grounds that "Tauri resolves some
+# dependencies per platform" so one lockfile could not serve Linux, Windows
+# and macOS at once. That is not how Cargo works: the lockfile lists every
+# platform's dependencies together and Cargo selects the right subset when it
+# builds, which is exactly why the lockfile already contained `windows-sys`,
+# `winapi` and `gtk` side by side.
 #
-# The usual advice is to commit lockfiles for binaries, and that is right for
-# reproducibility. It is not workable here yet: this crate is built on Linux,
-# Windows and macOS by different people, and Tauri resolves some dependencies
-# per platform. Revisit once CI pins the toolchain and generates the lockfile
-# on one platform.
-src-tauri/Cargo.lock
+# Ignoring it had a real cost. Without a committed lockfile every CI run
+# resolved dependencies fresh from the registry, so the build a user got was
+# not the build that was tested, and `cargo audit` reported on whatever
+# versions happened to be newest that day. That is how the audit gate fell
+# behind in the first place: the security floor lived only in
+# Cargo.toml's version requirements and nothing kept it enforced.
+#
+# The earlier merge collision with a contributor's local lockfile was a
+# normal consequence of one person tracking it and another not. Tracking it
+# everywhere resolves that.
 
 # Local documents and generated artefacts (untracked)
 docs/*.docx

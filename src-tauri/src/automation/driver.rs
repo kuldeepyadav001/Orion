@@ -6,11 +6,11 @@
 //! 3. Mouse clicking and cursor positioning
 //! 4. Text typing and hotkey dispatching
 
-use std::process::Command;
-use crate::error::{OrionError, Result};
 use super::ax::{
     collect_os_interactive_refs, format_os_tree_to_text, OsElement, OsSnapshot, WindowSummary,
 };
+use crate::error::{OrionError, Result};
+use std::process::Command;
 
 /// High-level OS automation driver.
 #[derive(Debug, Default)]
@@ -40,7 +40,8 @@ impl OsDriver {
         let target = match clean_app.as_str() {
             "notepad" | "notes" | "note" => "notepad",
             "calculator" | "calc" => "calc",
-            "explorer" | "files" | "file" | "file explorer" | "file manager" | "folder" | "folders" | "this pc" | "my computer" => "explorer",
+            "explorer" | "files" | "file" | "file explorer" | "file manager" | "folder"
+            | "folders" | "this pc" | "my computer" => "explorer",
             "terminal" | "cmd" | "command prompt" => "cmd",
             "powershell" => "powershell",
             "code" | "vs code" | "vscode" => "code",
@@ -72,7 +73,9 @@ impl OsDriver {
             Command::new("open")
                 .args(["-a", mac_target])
                 .spawn()
-                .map_err(|e| OrionError::Config(format!("Failed to launch '{mac_target}' on macOS: {e}")))?;
+                .map_err(|e| {
+                    OrionError::Config(format!("Failed to launch '{mac_target}' on macOS: {e}"))
+                })?;
         }
 
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -82,7 +85,12 @@ impl OsDriver {
                     let candidates = ["nautilus", "thunar", "dolphin", "pcmanfm", "nemo", "caja"];
                     let mut found = None;
                     for c in candidates {
-                        if std::process::Command::new("which").arg(c).output().map(|o| o.status.success()).unwrap_or(false) {
+                        if std::process::Command::new("which")
+                            .arg(c)
+                            .output()
+                            .map(|o| o.status.success())
+                            .unwrap_or(false)
+                        {
                             found = Some(c.to_string());
                             break;
                         }
@@ -93,7 +101,12 @@ impl OsDriver {
                     let candidates = ["gnome-calculator", "kcalc", "galculator", "xcalc"];
                     let mut found = None;
                     for c in candidates {
-                        if std::process::Command::new("which").arg(c).output().map(|o| o.status.success()).unwrap_or(false) {
+                        if std::process::Command::new("which")
+                            .arg(c)
+                            .output()
+                            .map(|o| o.status.success())
+                            .unwrap_or(false)
+                        {
                             found = Some(c.to_string());
                             break;
                         }
@@ -104,7 +117,12 @@ impl OsDriver {
                     let candidates = ["gedit", "kate", "mousepad", "xed", "leafpad"];
                     let mut found = None;
                     for c in candidates {
-                        if std::process::Command::new("which").arg(c).output().map(|o| o.status.success()).unwrap_or(false) {
+                        if std::process::Command::new("which")
+                            .arg(c)
+                            .output()
+                            .map(|o| o.status.success())
+                            .unwrap_or(false)
+                        {
                             found = Some(c.to_string());
                             break;
                         }
@@ -116,7 +134,12 @@ impl OsDriver {
                     let candidates = ["google-chrome", "chromium", "chromium-browser"];
                     let mut found = None;
                     for c in candidates {
-                        if std::process::Command::new("which").arg(c).output().map(|o| o.status.success()).unwrap_or(false) {
+                        if std::process::Command::new("which")
+                            .arg(c)
+                            .output()
+                            .map(|o| o.status.success())
+                            .unwrap_or(false)
+                        {
                             found = Some(c.to_string());
                             break;
                         }
@@ -128,10 +151,9 @@ impl OsDriver {
 
             let parts: Vec<&str> = linux_cmd.split_whitespace().collect();
             if let Some((first, rest)) = parts.split_first() {
-                Command::new(first)
-                    .args(rest)
-                    .spawn()
-                    .map_err(|e| OrionError::Config(format!("Failed to launch '{first}' on Linux: {e}")))?;
+                Command::new(first).args(rest).spawn().map_err(|e| {
+                    OrionError::Config(format!("Failed to launch '{first}' on Linux: {e}"))
+                })?;
             }
         }
 
@@ -170,7 +192,9 @@ impl OsDriver {
                 .output();
         }
 
-        Ok(format!("Brought window '{clean_target}' to the foreground."))
+        Ok(format!(
+            "Brought window '{clean_target}' to the foreground."
+        ))
     }
 
     /// Closes a running window or process gracefully.
@@ -197,9 +221,7 @@ impl OsDriver {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = Command::new("pkill")
-                .args(["-f", &clean_target])
-                .output();
+            let _ = Command::new("pkill").args(["-f", &clean_target]).output();
         }
 
         Ok(format!("Closed window '{clean_target}'."))
@@ -234,13 +256,25 @@ impl OsDriver {
         #[cfg(not(target_os = "windows"))]
         {
             // Linux/X11 simulation if xdotool exists
-            let btn_num = if button.eq_ignore_ascii_case("right") { "3" } else { "1" };
+            let btn_num = if button.eq_ignore_ascii_case("right") {
+                "3"
+            } else {
+                "1"
+            };
             let _ = Command::new("xdotool")
-                .args(["mousemove", &x.to_string(), &y.to_string(), "click", btn_num])
+                .args([
+                    "mousemove",
+                    &x.to_string(),
+                    &y.to_string(),
+                    "click",
+                    btn_num,
+                ])
                 .output();
         }
 
-        Ok(format!("Simulated {button} click at coordinates ({x}, {y})"))
+        Ok(format!(
+            "Simulated {button} click at coordinates ({x}, {y})"
+        ))
     }
 
     /// Types text into the focused window.
@@ -275,7 +309,10 @@ impl OsDriver {
                 .output();
         }
 
-        Ok(format!("Successfully typed {} characters into active window", text.len()))
+        Ok(format!(
+            "Successfully typed {} characters into active window",
+            text.len()
+        ))
     }
 
     /// Dispatches an OS keyboard shortcut or sequence.
@@ -320,9 +357,7 @@ impl OsDriver {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = Command::new("xdotool")
-                .args(["key", &combo])
-                .output();
+            let _ = Command::new("xdotool").args(["key", &combo]).output();
         }
 
         Ok(format!("Dispatched keyboard hotkey sequence: {combo}"))
@@ -356,7 +391,10 @@ impl OsDriver {
 
             for (idx, item) in items.iter().enumerate() {
                 let id = item["Id"].as_i64().unwrap_or(0).to_string();
-                let proc = item["ProcessName"].as_str().unwrap_or("unknown").to_string();
+                let proc = item["ProcessName"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_string();
                 let title = item["MainWindowTitle"].as_str().unwrap_or("").to_string();
 
                 if !title.trim().is_empty() {
@@ -393,7 +431,12 @@ impl OsDriver {
                     role: "Edit".into(),
                     name: "Document Text Area".into(),
                     class_name: Some("RichEditD2DPT".into()),
-                    rect: Some([win.rect[0] + 10, win.rect[1] + 60, win.rect[2] - 20, win.rect[3] - 70]),
+                    rect: Some([
+                        win.rect[0] + 10,
+                        win.rect[1] + 60,
+                        win.rect[2] - 20,
+                        win.rect[3] - 70,
+                    ]),
                     enabled: true,
                     focused: true,
                     children: vec![],
@@ -529,18 +572,16 @@ impl OsDriver {
                     rect: Some([1020, 140, 360, 520]),
                     enabled: true,
                     focused: false,
-                    children: vec![
-                        OsElement {
-                            ref_id: "@d5".into(),
-                            role: "Edit".into(),
-                            name: "Display".into(),
-                            class_name: None,
-                            rect: Some([1030, 170, 340, 48]),
-                            enabled: true,
-                            focused: false,
-                            children: vec![],
-                        },
-                    ],
+                    children: vec![OsElement {
+                        ref_id: "@d5".into(),
+                        role: "Edit".into(),
+                        name: "Display".into(),
+                        class_name: None,
+                        rect: Some([1030, 170, 340, 48]),
+                        enabled: true,
+                        focused: false,
+                        children: vec![],
+                    }],
                 },
             ],
         };

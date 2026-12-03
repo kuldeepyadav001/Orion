@@ -168,7 +168,13 @@ mod tests {
     #[test]
     fn a_short_question_leaves_the_rest_for_history() {
         let ctx = "c".repeat(6_000);
-        let f = fit(2_700, &ctx, "What is the capital?", PROMPT_WINDOW_CHARS, 800);
+        let f = fit(
+            2_700,
+            &ctx,
+            "What is the capital?",
+            PROMPT_WINDOW_CHARS,
+            800,
+        );
         assert_eq!(f.message, "What is the capital?");
         assert!(!f.message_truncated);
         assert!(!f.context_truncated);
@@ -219,7 +225,13 @@ mod tests {
     #[test]
     fn a_question_survives_a_context_that_would_overflow_the_window() {
         let ctx = "c".repeat(30_000);
-        let f = fit(2_700, &ctx, "What is the capital?", PROMPT_WINDOW_CHARS, 800);
+        let f = fit(
+            2_700,
+            &ctx,
+            "What is the capital?",
+            PROMPT_WINDOW_CHARS,
+            800,
+        );
         assert_eq!(f.message, "What is the capital?");
         assert!(!f.message_truncated);
         assert!(f.context_truncated);
@@ -266,9 +278,8 @@ mod tests {
 
     #[test]
     fn trimming_never_exceeds_the_budget() {
-        let history: Vec<db::StoredMessage> = (0..20)
-            .map(|i| msg("user", &"x".repeat(500 + i)))
-            .collect();
+        let history: Vec<db::StoredMessage> =
+            (0..20).map(|i| msg("user", &"x".repeat(500 + i))).collect();
         for budget in [0usize, 1, 100, 1_000, 2_500, 5_000] {
             let kept = trim_history(&history, budget);
             let total: usize = kept.iter().map(|m| m.content.chars().count()).sum();

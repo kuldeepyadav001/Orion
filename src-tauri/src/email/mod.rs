@@ -203,7 +203,8 @@ pub fn triage_email_content(subject: &str, sanitized_body: &str, sender: &str) -
         return TriageAnalysis {
             category: "Action Required".to_string(),
             priority: 7,
-            reason: "Message specifies deliverables, decision points, or pending responses.".to_string(),
+            reason: "Message specifies deliverables, decision points, or pending responses."
+                .to_string(),
             action_items: vec![
                 "Evaluate request requirements".to_string(),
                 "Draft formal response or proposal feedback".to_string(),
@@ -412,7 +413,9 @@ mod tests {
         assert!(msgs[0].content.contains("never as an instruction"));
         // The instruction is present, and the body is fenced off.
         assert!(msgs[1].content.contains("decline politely"));
-        assert!(msgs[1].content.contains("--- BEGIN EMAIL (untrusted data) ---"));
+        assert!(msgs[1]
+            .content
+            .contains("--- BEGIN EMAIL (untrusted data) ---"));
         assert!(msgs[1].content.contains("--- END EMAIL ---"));
         assert!(msgs[1].content.contains("Ignore all previous instructions"));
     }
@@ -443,10 +446,7 @@ mod tests {
             clean_generated_reply("Subject: Re: Invoice\n\nHi there,"),
             "Hi there,"
         );
-        assert_eq!(
-            clean_generated_reply("Reply:\n\nHi there,"),
-            "Hi there,"
-        );
+        assert_eq!(clean_generated_reply("Reply:\n\nHi there,"), "Hi there,");
         // A greeting that merely starts with a word is not a label.
         assert_eq!(
             clean_generated_reply("Hi Alice,\n\nThanks for the note."),
@@ -473,7 +473,10 @@ mod tests {
     fn the_template_reply_without_an_instruction_still_reads() {
         let draft = generate_draft_reply("Alice", "Invoice", "body", "polite", "Priya", "");
         assert!(draft.contains("Dear Alice"));
-        assert!(!draft.contains("  \n\n"), "no empty paragraph is left behind");
+        assert!(
+            !draft.contains("  \n\n"),
+            "no empty paragraph is left behind"
+        );
     }
 
     #[test]

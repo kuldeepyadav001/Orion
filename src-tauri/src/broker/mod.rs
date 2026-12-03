@@ -6,15 +6,15 @@
 pub mod audit;
 pub mod domain;
 pub mod path;
-pub mod tier;
 #[cfg(test)]
 pub mod tests;
+pub mod tier;
 
+use chrono::{Duration, Utc};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use chrono::{Duration, Utc};
-use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::db::Db;
@@ -201,7 +201,10 @@ impl CapabilityBroker {
             };
 
             let prompt = ticket.prompt.clone();
-            self.tickets.lock().await.insert(ticket_id.clone(), (ticket, expires_at));
+            self.tickets
+                .lock()
+                .await
+                .insert(ticket_id.clone(), (ticket, expires_at));
 
             let db = self.db.lock().await;
             let _ = log_audit(
@@ -239,9 +242,9 @@ impl CapabilityBroker {
     /// Confirm and claim an action ticket issued during a T2/T3 evaluation.
     pub async fn confirm_ticket(&self, ticket_id: &str) -> Result<ActionKind> {
         let mut map = self.tickets.lock().await;
-        let (ticket, expires_at) = map
-            .remove(ticket_id)
-            .ok_or_else(|| OrionError::Security(format!("confirmation ticket '{ticket_id}' not found")))?;
+        let (ticket, expires_at) = map.remove(ticket_id).ok_or_else(|| {
+            OrionError::Security(format!("confirmation ticket '{ticket_id}' not found"))
+        })?;
 
         if Utc::now() > expires_at {
             return Err(OrionError::Security(format!(
@@ -298,7 +301,9 @@ impl CapabilityBroker {
         match self.evaluate(directive, action).await? {
             EvaluationResult::Allowed { .. } => {}
             EvaluationResult::RequiresConfirmation { .. } => {
-                return Err(OrionError::Security("unexpected confirmation required for T1".into()));
+                return Err(OrionError::Security(
+                    "unexpected confirmation required for T1".into(),
+                ));
             }
             EvaluationResult::Blocked { reason } => {
                 return Err(OrionError::Security(format!("T1 write blocked: {reason}")));
@@ -320,12 +325,7 @@ impl CapabilityBroker {
         };
 
         let db = self.db.lock().await;
-        let _ = record_undo_snapshot(
-            db.conn(),
-            "write_draft",
-            &full_path,
-            pre_bytes.as_deref(),
-        )?;
+        let _ = record_undo_snapshot(db.conn(), "write_draft", &full_path, pre_bytes.as_deref())?;
 
         // Write content
         if let Some(parent) = full_path.parent() {

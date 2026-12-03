@@ -85,7 +85,11 @@ pub fn role_of_filename(name: &str) -> ModelRole {
     if ModelRole::Coder.markers().iter().any(|m| lower.contains(m)) {
         return ModelRole::Coder;
     }
-    if ModelRole::Reasoning.markers().iter().any(|m| lower.contains(m)) {
+    if ModelRole::Reasoning
+        .markers()
+        .iter()
+        .any(|m| lower.contains(m))
+    {
         return ModelRole::Reasoning;
     }
     ModelRole::General
@@ -328,7 +332,8 @@ mod tests {
     use super::*;
 
     fn scratch_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("orion-residency-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("orion-residency-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
