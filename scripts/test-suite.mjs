@@ -770,6 +770,18 @@ async function runTests() {
     /predicted_per_second/.test(engineRs),
     "The engine reads the sidecar's own decode timing"
   );
+  assert(
+    /last_rate\.write\(\)\.await = None/.test(engineRs),
+    "A cancelled generation leaves no measurement, so stopping a slow answer cannot demote the model"
+  );
+  assert(
+    /CANCEL_POLL/.test(engineRs),
+    "A sidecar that has gone quiet can still be stopped"
+  );
+  assert(
+    /data == "\[DONE\]"/.test(engineRs) && /done = true/.test(engineRs),
+    "The done sentinel ends the reply instead of waiting for the connection to close"
+  );
 
   // The step-down must reload the resident model, not just relabel it.
   const stepdownRs = readFileSync(resolve(root, "src-tauri/src/stepdown.rs"), "utf-8");

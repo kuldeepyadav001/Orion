@@ -23,6 +23,15 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::error::{OrionError, Result};
 
+/// How often the cancel flag is checked while the sidecar is quiet.
+///
+/// There is no request timeout — a generation legitimately runs for
+/// minutes on CPU-only hardware — so cancellation is the only way out of
+/// a slow answer. The flag has to be checked even when no token is
+/// arriving, or a sidecar that is still evaluating a long prompt cannot
+/// be stopped at all.
+const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(120);
+
 /// Lifecycle of the inference engine, surfaced to the UI.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -363,9 +372,38 @@ impl Engine {
         let mut first_token_at: Option<std::time::Instant> = None;
         let mut last_token_at: Option<std::time::Instant> = None;
 
-        while let Some(chunk) = stream.next().await {
+        // Whether the user stopped the generation, and whether the
+        // sidecar said it was finished.
+        let mut cancelled = false;
+        let mut done = false;
+
+        loop {
+            // The read is polled with a tick so that a cancel is honoured
+            // even when no token is arriving.
+            //
+            // There is no request timeout — generation legitimately runs
+            // for minutes on CPU-only hardware — so cancellation is the
+            // only way out of a slow answer. A sidecar that is still
+            // evaluating a long prompt sends nothing at all, and a flag
+            // that is only read when a token arrives cannot stop it.
+            let next = tokio::select! {
+                chunk = stream.next() => chunk,
+                _ = tokio::time::sleep(CANCEL_POLL) => {
+                    if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        cancelled = true;
+                        None
+                    } else {
+                        continue;
+                    }
+                }
+            };
+
+            let Some(chunk) = next else {
+                break;
+            };
+
             if flag.load(std::sync::atomic::Ordering::Relaxed) {
-                tracing::info!("generation cancelled by user");
+                cancelled = true;
                 break;
             }
 
@@ -383,6 +421,12 @@ impl Engine {
                     continue;
                 };
                 if data == "[DONE]" {
+                    // The sidecar is done with the answer. It will not
+                    // close the socket — llama.cpp answers with
+                    // `Keep-Alive` and keeps the connection for reuse —
+                    // so the reply has to end here rather than waiting
+                    // for the HTTP body to run out.
+                    done = true;
                     break;
                 }
 
@@ -411,11 +455,34 @@ impl Engine {
                     }
                 }
             }
+
+            if done {
+                break;
+            }
+        }
+
+        if cancelled {
+            tracing::info!("generation cancelled by user");
         }
 
         *self.cancel.lock().await = None;
         self.generating
             .store(false, std::sync::atomic::Ordering::Relaxed);
+
+        // A cancelled generation is not a measurement.
+        //
+        // The usual reason to cancel is that the answer is taking too
+        // long, so a cancelled stream is the user's own impatience and
+        // not evidence about the model. Measuring it anyway meant that
+        // stopping a slow answer could get the model demoted for it.
+        //
+        // The previous measurement is cleared as well: leaving it in
+        // place would let the step-down policy act on the same slow
+        // answer a second time.
+        if cancelled {
+            *self.last_rate.write().await = None;
+            return Ok(full);
+        }
 
         // Record how fast the machine actually managed this generation. The
         // sidecar's own number is preferred because it excludes transport
@@ -672,9 +739,17 @@ mod tests {
     /// rather than guess. This stands up a throwaway HTTP server that
     /// replies with a realistic llama.cpp frame sequence and records what
     /// the client asked for.
+    ///
+    /// `hold_secs` keeps the connection open after the frames have been
+    /// sent. A real sidecar does exactly that: llama.cpp answers with
+    /// `Keep-Alive: timeout=5, max=100` and does not close the socket
+    /// when the answer is finished. A mock that closes the connection
+    /// hides every bug that depends on the client noticing the end of the
+    /// answer by itself.
     async fn mock_sse_server(
         frames: Vec<&'static str>,
         captured: Arc<std::sync::Mutex<String>>,
+        hold_secs: u64,
     ) -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -707,6 +782,9 @@ mod tests {
             }
             let _ = socket.write_all(response.as_bytes()).await;
             let _ = socket.flush().await;
+            if hold_secs > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(hold_secs)).await;
+            }
             let _ = socket.shutdown().await;
         });
 
@@ -728,6 +806,7 @@ mod tests {
                 "data: [DONE]\n\n",
             ],
             captured.clone(),
+            5,
         )
         .await;
 
@@ -784,6 +863,7 @@ mod tests {
                 "data: [DONE]\n\n",
             ],
             captured,
+            5,
         )
         .await;
 
@@ -833,6 +913,7 @@ mod tests {
                 "data: [DONE]\n\n",
             ],
             captured,
+            5,
         )
         .await;
 
@@ -873,5 +954,167 @@ mod tests {
         // running generation would kill the answer the user is reading.
         let engine = Engine::new();
         assert!(!engine.is_generating());
+    }
+
+    /// A sidecar that sends nothing and keeps the connection open.
+    ///
+    /// This is what a slow model looks like while it is still evaluating
+    /// a long prompt: the connection is alive, but no token arrives for
+    /// a long time.
+    async fn quiet_sidecar(captured: Arc<std::sync::Mutex<String>>) -> u16 {
+        mock_sse_server(
+            vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\" two\"}}]}\n\n",
+            ],
+            captured,
+            30,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn cancelling_stops_a_generation_the_sidecar_has_gone_quiet_on() {
+        // The Stop button is the only way out of a generation that is
+        // taking too long — there is no request timeout. But the cancel
+        // flag was only checked when a token arrived, so a sidecar that
+        // was still evaluating a long prompt could not be stopped at
+        // all: the flag was set, and nothing read it until the next
+        // token turned up.
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let port = quiet_sidecar(captured).await;
+
+        let engine = std::sync::Arc::new(Engine::new());
+        engine
+            .set_config(EngineConfig {
+                model_path: std::path::PathBuf::from("/tmp/x.gguf"),
+                host: "127.0.0.1".into(),
+                port,
+                auth_token: "t".into(),
+                ctx_size: 512,
+                threads: 1,
+            })
+            .await;
+
+        let canceller = engine.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            canceller.cancel().await;
+        });
+
+        let started = std::time::Instant::now();
+        let reply = engine
+            .chat_stream(
+                vec![ChatMessage {
+                    role: "user".into(),
+                    content: "hi".into(),
+                }],
+                |_| {},
+            )
+            .await
+            .expect("stream");
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a cancel must not wait for the next token: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(reply, "one two", "the text so far is kept");
+        assert!(!engine.is_generating());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_generation_is_not_a_measurement() {
+        // This is the nastiest one. The usual reason to cancel is that
+        // the answer is taking too long — so a cancelled generation is
+        // the user's own impatience, not evidence about the model.
+        //
+        // Measuring it anyway let the user stop a slow answer and get
+        // their model permanently demoted for it.
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let port = quiet_sidecar(captured).await;
+
+        let engine = std::sync::Arc::new(Engine::new());
+        engine
+            .set_config(EngineConfig {
+                model_path: std::path::PathBuf::from("/tmp/x.gguf"),
+                host: "127.0.0.1".into(),
+                port,
+                auth_token: "t".into(),
+                ctx_size: 512,
+                threads: 1,
+            })
+            .await;
+
+        let canceller = engine.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            canceller.cancel().await;
+        });
+
+        engine
+            .chat_stream(
+                vec![ChatMessage {
+                    role: "user".into(),
+                    content: "hi".into(),
+                }],
+                |_| {},
+            )
+            .await
+            .expect("stream");
+
+        assert!(
+            engine.last_rate().await.is_none(),
+            "a cancelled generation must leave no measurement behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_done_sentinel_ends_the_reply_without_waiting_for_the_connection() {
+        // llama.cpp answers with `Keep-Alive: timeout=5, max=100` and
+        // leaves the socket open after `data: [DONE]`. The client has to
+        // take the hint, or the reply hangs until the server decides to
+        // let the connection go.
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let port = mock_sse_server(
+            vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            ],
+            captured,
+            30,
+        )
+        .await;
+
+        let engine = Engine::new();
+        engine
+            .set_config(EngineConfig {
+                model_path: std::path::PathBuf::from("/tmp/x.gguf"),
+                host: "127.0.0.1".into(),
+                port,
+                auth_token: "t".into(),
+                ctx_size: 512,
+                threads: 1,
+            })
+            .await;
+
+        let started = std::time::Instant::now();
+        let reply = engine
+            .chat_stream(
+                vec![ChatMessage {
+                    role: "user".into(),
+                    content: "hi".into(),
+                }],
+                |_| {},
+            )
+            .await
+            .expect("stream");
+
+        assert_eq!(reply, "done");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "[DONE] must end the reply on its own: {:?}",
+            started.elapsed()
+        );
     }
 }

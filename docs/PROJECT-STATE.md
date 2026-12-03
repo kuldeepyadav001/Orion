@@ -2152,6 +2152,84 @@ five unit tests over `bundled_libraries_candidates`.
 
 ---
 
+### 8.19 M1 — the Stop button did nothing, and stopping a slow answer demoted the model
+
+**Found by:** writing the M1 mock-SSE tests, whose first version hung
+the whole Rust suite. The hang was in the test's own mock server, but
+making it hang exposed three defects in the client it was testing, all
+in the same read loop.
+
+**Symptom 1 — the Stop button was dead while the model was busy.**
+There is deliberately no request timeout ("generation legitimately runs
+for minutes on CPU-only hardware"), so cancellation is the only way out
+of a slow answer. The cancel flag was read at the top of the read loop
+— which is only reached when a token arrives. A sidecar that is still
+evaluating a long prompt sends nothing at all, so pressing Stop set the
+flag and nothing read it until the next token turned up. The measured
+delay was the full generation: **30 s** against a mock that went quiet,
+where the flag was set after 250 ms.
+
+**Cause.** The flag was only polled on the arrival of data, so "cancel"
+was really "cancel, once the next token shows up".
+
+**Fix.** The read is now polled on a 120 ms tick, so a cancel is
+honoured whether or not a token is arriving. The tick is inside a
+`tokio::select!` over `stream.next()`, which is cancel-safe: the frame
+future is only dropped while it is pending, so no chunk is lost.
+
+**Symptom 2 — the reply waited for the socket to close.** llama.cpp
+answers with `Transfer-Encoding: chunked` and `Keep-Alive:
+timeout=5, max=100`, and it does not close the connection when the
+answer is done. `data: [DONE]` broke the inner line-parsing loop but
+not the outer read loop, so the client sat waiting for the HTTP body to
+run out. Measured against the real sidecar: **30 s** instead of the
+~0.1 s the answer actually took.
+
+**Fix.** The `[DONE]` sentinel now ends the read.
+
+**Symptom 3 — stopping a slow answer got the model demoted for it.**
+This is the worst of the three. A cancelled generation still fell
+through to the rate calculation, and the partial stream was measured
+like any other answer. The usual reason to cancel is that the answer is
+taking too long, so the user's own impatience was recorded as evidence
+that the model was too slow — and M1's step-down policy acted on it.
+A user who stopped a slow answer could get their model permanently
+downgraded because they stopped it.
+
+**Fix.** A cancelled generation is not a measurement. It leaves no rate
+behind, and the previous rate is cleared too: leaving it in place would
+let the step-down policy act on the same slow answer a second time.
+
+**Verification.** Three new Rust tests over the real behaviour, all of
+which fail on the old code with the numbers above. The mock sidecar
+now holds the connection open the way a real one does, because a mock
+that closes the socket hides every bug that depends on the client
+noticing the end of the answer itself.
+
+| Check | Before | After |
+|---|---|---|
+| Cancel while the sidecar is quiet | 30.0 s | < 0.5 s |
+| Reply ends at `[DONE]` | 30.0 s | < 0.5 s |
+| Rate left by a cancelled generation | `Some(1.4 tok/s)` | `None` |
+
+Measured against the bundled `llama-server` (build 4585) with
+Qwen2.5-0.5B Q4_K_M:
+
+| Check | Result |
+|---|---|
+| Normal generation | 192 characters in 4.44 s |
+| Measured rate | 27.05 tok/s, source `Sidecar` (the sidecar's own `predicted_per_second`) |
+| Cancel mid-generation | returned in 323 ms |
+| Rate after the cancel | `None` |
+
+**Regression gates added.** Three Rust tests in `src-tauri/src/engine.rs`
+(`cancelling_stops_a_generation_the_sidecar_has_gone_quiet_on`,
+`a_cancelled_generation_is_not_a_measurement`,
+`the_done_sentinel_ends_the_reply_without_waiting_for_the_connection`)
+and four contract assertions in `scripts/test-suite.mjs`.
+
+---
+
 ## 9. ARCHITECTURE DECISIONS
 
 Significant, hard-to-reverse choices with their reasoning. Format: context →
