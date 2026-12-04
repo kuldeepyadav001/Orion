@@ -19,6 +19,7 @@ pub mod engine;
 pub mod error;
 pub mod hashing;
 pub mod ingest;
+pub mod loading;
 pub mod models;
 pub mod persona;
 pub mod presence;
@@ -129,6 +130,20 @@ pub struct AppState {
     /// Without a lock they would tear down the sidecar underneath each
     /// other and leave the engine with no model at all.
     pub resident_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Whether this machine can offload the model to a GPU.
+    ///
+    /// Resolved once, lazily, by asking the sidecar itself: run
+    /// `llama-server --list-devices` and see whether it prints a device.
+    /// That is the only question that matters, because it reflects the
+    /// backends the binary was actually built with *and* the devices it
+    /// can actually reach.
+    ///
+    /// Asking for offload on a machine that cannot offload is not free,
+    /// and on a machine with a broken GPU driver it is fatal: the sidecar
+    /// aborts and the model never loads at all. When the probe cannot be
+    /// run the answer is [`loading::GpuSupport::None`] — CPU is always
+    /// correct, just slower.
+    pub gpu_support: Arc<tokio::sync::OnceCell<loading::GpuSupport>>,
 }
 
 /* ------------------------------------------------------------------ */
@@ -580,6 +595,70 @@ async fn engine_status(state: State<'_, AppState>) -> Result<EngineStatus> {
     Ok(state.engine.status().await)
 }
 
+/// The engine's loading settings, as the settings panel shows them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineLoadingSettings {
+    /// Context window in tokens.
+    pub context_tokens: u32,
+    /// The smallest context window Orion will run with.
+    pub min_context_tokens: u32,
+    /// The largest context window Orion will run with.
+    pub max_context_tokens: u32,
+    /// Whether this machine can offload the model to a GPU.
+    pub gpu_available: bool,
+}
+
+#[tauri::command]
+async fn engine_loading_settings(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EngineLoadingSettings> {
+    let raw = {
+        let db = state.db.lock().await;
+        db.get_setting(loading::SETTING_CONTEXT_TOKENS)
+            .ok()
+            .flatten()
+    };
+    let context_tokens = loading::parse_context(raw.as_deref());
+    // Wait for the device probe if it has not finished yet, so the panel
+    // does not report "no GPU" merely because the probe is still running.
+    let gpu_available = probe_gpu_support(&app).await == loading::GpuSupport::Present;
+    Ok(EngineLoadingSettings {
+        context_tokens,
+        min_context_tokens: loading::MIN_CONTEXT_TOKENS,
+        max_context_tokens: loading::MAX_CONTEXT_TOKENS,
+        gpu_available,
+    })
+}
+
+/// Change the context window the engine runs with.
+///
+/// The value is clamped rather than rejected. The change takes effect the
+/// next time the model is loaded: the resident model keeps the window it
+/// was started with until it is swapped out, because changing it under a
+/// running generation would invalidate the conversation in flight.
+#[tauri::command]
+async fn set_engine_context_tokens(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    context_tokens: u32,
+) -> Result<EngineLoadingSettings> {
+    let clamped = loading::clamp_context(context_tokens);
+    {
+        let db = state.db.lock().await;
+        db.set_setting(loading::SETTING_CONTEXT_TOKENS, &clamped.to_string())?;
+    }
+    tracing::info!(context_tokens = clamped, "context window changed");
+
+    let gpu_available = probe_gpu_support(&app).await == loading::GpuSupport::Present;
+    Ok(EngineLoadingSettings {
+        context_tokens: clamped,
+        min_context_tokens: loading::MIN_CONTEXT_TOKENS,
+        max_context_tokens: loading::MAX_CONTEXT_TOKENS,
+        gpu_available,
+    })
+}
+
 /// Send a user message and stream the reply back as `chat://token` events.
 /// Start the engine if it is not already running.
 ///
@@ -593,6 +672,15 @@ async fn engine_status(state: State<'_, AppState>) -> Result<EngineStatus> {
 /// cached pages. 180 s is generous on purpose — the alternative is telling
 /// someone their message failed when the model was seconds away.
 const ENGINE_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// How long to wait for the outgoing model to release its memory before
+/// the next one is mapped.
+///
+/// The outgoing process is killed and then waited for, so this is only
+/// reached when the kernel is unusually slow to reclaim the address
+/// space. Past it, the swap proceeds anyway: a model that is still
+/// resident is a memory problem, not a reason to refuse to answer.
+const MODEL_UNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Start the engine if needed, and **wait until it can actually answer**.
 ///
@@ -727,7 +815,15 @@ async fn send_message(
         );
 
         // 1. Unload current model from RAM
-        state.sidecars.terminate("llama-server (chat)");
+        //
+        // Waiting for the process to actually exit is what makes the next
+        // model able to take its place: until the kernel has torn the old
+        // one down, its pages are still resident. This used to be a fixed
+        // 400 ms sleep, which was either longer than the machine needed
+        // or not long enough, depending on the machine.
+        let unloaded = state
+            .sidecars
+            .terminate_and_wait("llama-server (chat)", MODEL_UNLOAD_TIMEOUT);
         state
             .engine
             .set_status(
@@ -735,11 +831,11 @@ async fn send_message(
                 format!("Swapping to {to} model in RAM..."),
             )
             .await;
+        if let Some(waited) = unloaded {
+            tracing::info!(?waited, "previous model released");
+        }
 
-        // 2. Wait 400 ms for OS memory release
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-
-        // 3. Spawn target model into RAM
+        // 2. Spawn target model into RAM
         let sidecars = state.sidecars.clone();
         let handle = app.clone();
         let engine = state.engine.clone();
@@ -931,11 +1027,21 @@ async fn send_message(
         (None, Some(web)) => web.clone(),
         (None, None) => String::new(),
     };
+    // Fit the prompt to the window the running engine was actually
+    // started with, not to a constant. The window is configurable, and a
+    // prompt built for a wider window than the engine has is rejected
+    // outright rather than answered.
+    let ctx_tokens = state
+        .engine
+        .config()
+        .await
+        .map(|c| c.ctx_size as usize)
+        .unwrap_or(prompt::CONTEXT_WINDOW_TOKENS);
     let fitted = prompt::fit(
         full_system_prompt.chars().count(),
         &context_block,
         &message,
-        prompt::PROMPT_WINDOW_CHARS,
+        prompt::window_chars(ctx_tokens),
         prompt::PROMPT_OVERHEAD_CHARS,
     );
     let message = fitted.message;
@@ -3019,6 +3125,190 @@ async fn cancel_resource_download(state: State<'_, AppState>) -> Result<()> {
     Ok(())
 }
 
+/// Wait until the chat model is not loading, before starting the embedder.
+///
+/// The rule is simple: the chat model always wins the cold-start race.
+/// The embedder starts when either
+///
+/// * the chat model is up, or
+/// * no message has been sent for the grace period — in which case the
+///   user is not waiting on anything and semantic search can have the
+///   machine to itself.
+///
+/// The second condition matters: somebody who only ever searches their
+/// documents should still get semantic search, and should not have to
+/// send a chat message to get it.
+async fn wait_for_chat_quiet(engine: &Arc<Engine>) {
+    let grace = loading::EMBED_DEFER_GRACE;
+    let mut idle_since = std::time::Instant::now();
+    let mut last_activity = engine.last_activity();
+
+    loop {
+        tokio::time::sleep(loading::EMBED_DEFER_POLL).await;
+
+        let status = engine.status().await;
+
+        let activity = engine.last_activity();
+        if activity != last_activity {
+            // The user did something. Give the chat model the machine.
+            last_activity = activity;
+            idle_since = std::time::Instant::now();
+            continue;
+        }
+
+        let decision = loading::embed_decision(
+            status.state == EngineState::Ready,
+            status.state == EngineState::Error,
+            idle_since.elapsed(),
+            grace,
+        );
+        match decision {
+            loading::EmbedDecision::Start => {
+                tracing::info!("starting the embedding sidecar");
+                return;
+            }
+            loading::EmbedDecision::Wait => continue,
+        }
+    }
+}
+
+/// The context window the engine should use, in tokens.
+///
+/// Read from the settings table so the choice survives a restart, and
+/// clamped into the supported range. A missing or corrupt row falls back
+/// to the default rather than stopping the engine from starting.
+async fn load_context_tokens(app: &tauri::AppHandle) -> u32 {
+    let Some(state) = app.try_state::<AppState>() else {
+        return loading::DEFAULT_CONTEXT_TOKENS;
+    };
+    let raw = {
+        let db = state.db.lock().await;
+        db.get_setting(loading::SETTING_CONTEXT_TOKENS)
+            .ok()
+            .flatten()
+    };
+    loading::parse_context(raw.as_deref())
+}
+
+/// Ask the sidecar whether this machine has a device to offload to.
+///
+/// `llama-server --list-devices` prints the backends the binary was built
+/// with and the devices it can reach. An empty list means there is no
+/// GPU here, and the model stays on the CPU.
+///
+/// The answer is cached in the app state: the probe costs a process
+/// launch, and the machine's hardware does not change while Orion is
+/// running.
+async fn probe_gpu_support(app: &tauri::AppHandle) -> loading::GpuSupport {
+    let Some(state) = app.try_state::<AppState>() else {
+        return loading::GpuSupport::None;
+    };
+    let cell = state.gpu_support.clone();
+    let app = app.clone();
+    *cell
+        .get_or_init(|| async move { run_gpu_probe(&app).await })
+        .await
+}
+
+/// Run `llama-server --list-devices` and read the answer.
+async fn run_gpu_probe(app: &tauri::AppHandle) -> loading::GpuSupport {
+    // The registry is needed before anything is spawned: an unregistered
+    // child is never killed and outlives the app. If there is no registry
+    // there is no probe.
+    let Some(state) = app.try_state::<AppState>() else {
+        tracing::info!("no app state; assuming CPU only");
+        return loading::GpuSupport::None;
+    };
+    let registry = state.sidecars.clone();
+
+    let sidecar = match app.shell().sidecar("llama-server") {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::info!(error = %e, "could not run the device probe; assuming CPU only");
+            return loading::GpuSupport::None;
+        }
+    };
+
+    // The probe has to run where the sidecar's own libraries are, or the
+    // backend it is meant to discover cannot be loaded at all.
+    let mut sidecar = sidecar.args(["--list-devices"]);
+    if let Some(work_dir) = sidecar_working_dir(app) {
+        sidecar = sidecar.current_dir(work_dir);
+    }
+    sync_sidecar_libraries();
+    let mut search_paths: Vec<String> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(target_dir) = exe.parent() {
+            search_paths.push(target_dir.to_string_lossy().to_string());
+        }
+    }
+    if let Some(bin_dir) = locate_binaries_dir() {
+        search_paths.push(bin_dir.to_string_lossy().to_string());
+    }
+    if let Some(bundled) = bundled_libraries_dir(app) {
+        search_paths.push(bundled.to_string_lossy().to_string());
+    }
+    if !search_paths.is_empty() {
+        let key = if cfg!(windows) {
+            "PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let existing = std::env::var(key).unwrap_or_default();
+        let joined = search_paths.join(sep);
+        let new_val = if existing.is_empty() {
+            joined
+        } else {
+            format!("{joined}{sep}{existing}")
+        };
+        sidecar = sidecar.env(key, new_val);
+    }
+
+    let (mut rx, child) = match sidecar.spawn() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::info!(error = %e, "device probe would not start; assuming CPU only");
+            return loading::GpuSupport::None;
+        }
+    };
+    // The probe is a sidecar like any other, so it goes in the registry:
+    // an unregistered child is never killed and outlives the app.
+    registry.register("llama-server (device probe)", child);
+
+    let mut listing = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut timed_out = false;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(CommandEvent::Stdout(b))) => {
+                listing.push_str(&String::from_utf8_lossy(&b));
+            }
+            Ok(Some(CommandEvent::Stderr(b))) => {
+                listing.push_str(&String::from_utf8_lossy(&b));
+            }
+            Ok(Some(CommandEvent::Terminated(_))) | Ok(None) => break,
+            Ok(Some(_)) => continue,
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+    if timed_out {
+        // Do not leave a process behind because the probe misbehaved.
+        registry.terminate("llama-server (device probe)");
+        tracing::info!("device probe timed out; assuming CPU only");
+        return loading::GpuSupport::None;
+    }
+    // The probe has exited on its own; it does not need killing later.
+    registry.unregister("llama-server (device probe)");
+
+    let support = loading::gpu_support_from_device_list(&listing);
+    tracing::info!(?support, "device probe finished");
+    support
+}
+
 /// Spawn `llama-server` bound to loopback on an ephemeral port with a random
 /// bearer token, then wait for it to report healthy.
 async fn start_engine(
@@ -3058,17 +3348,37 @@ async fn start_engine(
         .map(|n| (n.get().saturating_sub(1)).max(1))
         .unwrap_or(2);
 
+    // The context window is the user's choice, not a constant. A smaller
+    // window means a smaller KV cache: less memory to allocate, less to
+    // hold resident, and a faster load. It also means less room for
+    // retrieved documents and history, so it is not something to pick
+    // silently.
+    let ctx_size = load_context_tokens(&app).await;
+
+    // Offload only to a device that is actually there. Asking for GPU
+    // offload on a machine with no GPU backend is pointless work at load
+    // time, and asking for it on a machine with a broken driver makes the
+    // sidecar abort before the model is ever mapped.
+    let gpu = probe_gpu_support(&app).await;
+
     let cfg = EngineConfig {
         model_path: model_path.clone(),
         host: "127.0.0.1".into(),
         port,
         auth_token: token.clone(),
-        ctx_size: 4096,
+        ctx_size,
         threads,
     };
     engine.set_config(cfg.clone()).await;
 
-    tracing::info!(model = %model_path.display(), port, threads, "starting llama-server");
+    tracing::info!(
+        model = %model_path.display(),
+        port,
+        threads,
+        ctx_size,
+        gpu_layers = gpu.gpu_layers(),
+        "starting llama-server"
+    );
     engine
         .set_status(EngineState::Starting, "Starting inference engine…")
         .await;
@@ -3128,26 +3438,15 @@ async fn start_engine(
     }
 
     let spawned = sidecar
-        .args([
-            "--model".into(),
-            model_path.to_string_lossy().to_string(),
-            "--host".into(),
-            "127.0.0.1".into(),
-            "--port".into(),
-            port.to_string(),
-            "--api-key".into(),
-            token,
-            "--ctx-size".into(),
-            cfg.ctx_size.to_string(),
-            "--threads".into(),
-            threads.to_string(),
-            "--batch-size".into(),
-            "512".into(),
-            "--ubatch-size".into(),
-            "128".into(),
-            "-ngl".into(),
-            "99".into(),
-        ])
+        .args(loading::chat_server_args(
+            &model_path.to_string_lossy(),
+            "127.0.0.1",
+            port,
+            &token,
+            cfg.ctx_size,
+            threads,
+            gpu,
+        ))
         .spawn();
 
     let (mut rx, child) = match spawned {
@@ -3423,6 +3722,7 @@ pub fn run() {
                 tier_selection: Mutex::new(selection),
                 stepdown_state: Mutex::new(stepdown_state),
                 resident_lock: Arc::new(tokio::sync::Mutex::new(())),
+                gpu_support: Arc::new(tokio::sync::OnceCell::new()),
             });
 
             // Inactivity Sleep Watchdog (M10 Enterprise Kernel Hardening):
@@ -3549,12 +3849,38 @@ pub fn run() {
                 );
             }
 
+            // Ask the sidecar what devices it can see, now, so that the
+            // answer is already there when the first message arrives.
+            // The probe takes about 20 ms; doing it at launch keeps it off
+            // the path the user is actually waiting on.
+            {
+                let probe_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let support = probe_gpu_support(&probe_handle).await;
+                    tracing::info!(?support, "device support resolved");
+                });
+            }
+
             // The embedding sidecar warms up independently of the chat model.
             // It is small (~130 MB) and optional: if it never becomes ready,
             // search degrades to keyword-only rather than failing.
+            //
+            // But not *at the same time*. Two cold loads share the same
+            // disk and the same cores, and the one the user is waiting on
+            // is the chat model. Measured on a 2-core host, a concurrent
+            // embedder load added about half a second to the chat model's
+            // time-to-ready. So the embedder waits: it starts once the
+            // chat model is up, or after a grace period in which no
+            // message was sent at all, so search still works for someone
+            // who never chats.
             let embed_handle = app.handle().clone();
             let embed_sidecars = sidecars.clone();
+            let embed_engine = app
+                .try_state::<AppState>()
+                .map(|s| s.engine.clone())
+                .unwrap_or_else(|| Arc::new(Engine::new()));
             tauri::async_runtime::spawn(async move {
+                wait_for_chat_quiet(&embed_engine).await;
                 documents::start_embedder(embed_sidecars, embed_handle, embed).await;
             });
 
@@ -3570,6 +3896,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             engine_status,
+            engine_loading_settings,
+            set_engine_context_tokens,
             send_message,
             cancel_generation,
             list_sessions,

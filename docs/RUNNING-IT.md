@@ -54,7 +54,7 @@ model, 1 GB toolchains) and a working internet connection for the build. The
 app itself runs offline afterwards.
 
 **Nothing here has ever been run on a real desktop.** It compiles, it passes
-619 Rust tests and 134 JS assertions, clippy and the dependency audit are
+640 Rust tests and 147 JS assertions, clippy and the dependency audit are
 clean — but the window and tray icon have only ever been seen under a virtual
 display, and `Win+O` has never been pressed, because the machine I build on
 has no display session. You are the first person to actually run it. Expect

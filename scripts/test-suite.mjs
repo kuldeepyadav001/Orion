@@ -918,6 +918,88 @@ async function runTests() {
   );
 
   // ------------------------------------------------------------
+  // SUITE 11: MODEL LOADING PERFORMANCE
+  // ------------------------------------------------------------
+  // The engine used to poll /health every 700 ms, which put a dead
+  // interval between "the weights are mapped" and "the user sees a
+  // reply" on every cold start. These mirror the policy in
+  // src-tauri/src/loading.rs so a regression in either copy is visible.
+  console.log("\n▶ SUITE 11: Model Loading Performance (Cold-Start Dead Time)");
+
+  const loadingRs = readFileSync(resolve(root, "src-tauri/src/loading.rs"), "utf-8");
+  const enginePerfRs = readFileSync(resolve(root, "src-tauri/src/engine.rs"), "utf-8");
+  const libPerfRs = readFileSync(resolve(root, "src-tauri/src/lib.rs"), "utf-8");
+  const promptRs = readFileSync(resolve(root, "src-tauri/src/prompt.rs"), "utf-8");
+  const systemPanel = readFileSync(resolve(root, "src/SystemPanel.jsx"), "utf-8");
+
+  assert(
+    /pub const READY_POLL_FAST: Duration = Duration::from_millis\(25\)/.test(loadingRs) &&
+      /pub const READY_POLL_SLOW: Duration = Duration::from_millis\(100\)/.test(loadingRs),
+    "The readiness poll runs far more often than the old 700 ms"
+  );
+  assert(
+    !/sleep\([^)]*from_millis\(700\)/.test(enginePerfRs),
+    "The 700 ms readiness poll is gone from the engine"
+  );
+  assert(
+    /schedule\.delay\(health_started\.elapsed\(\)\)/.test(enginePerfRs),
+    "The engine uses the adaptive poll schedule"
+  );
+  assert(
+    /ready_probe/.test(enginePerfRs),
+    "Only one readiness poller runs at a time"
+  );
+
+  // The embedder must not race the chat model for the disk.
+  assert(
+    /wait_for_chat_quiet/.test(libPerfRs),
+    "The embedding sidecar waits for the chat model to settle"
+  );
+  assert(
+    /embed_decision/.test(loadingRs) && /EmbedDecision::Wait/.test(loadingRs),
+    "The embedder's wait is a testable policy, not an ad-hoc sleep"
+  );
+
+  // GPU offload only where there is a device to offload to.
+  assert(
+    /gpu_support_from_device_list/.test(loadingRs) &&
+      /--list-devices/.test(libPerfRs),
+    "GPU offload is requested only when the sidecar reports a device"
+  );
+  assert(
+    /GPU_LAYERS_NONE: i32 = 0/.test(loadingRs) && /GPU_LAYERS_ALL: i32 = 99/.test(loadingRs),
+    "The offload request is explicit: all layers, or none"
+  );
+
+  // The context window is the user's choice, and the prompt follows it.
+  assert(
+    /pub const SETTING_CONTEXT_TOKENS: &str = "engine\.context_tokens"/.test(loadingRs),
+    "The context window is persisted as a setting"
+  );
+  assert(
+    /pub fn window_chars/.test(promptRs) &&
+      /prompt::window_chars\(ctx_tokens\)/.test(libPerfRs),
+    "The prompt budget follows the window the engine was started with"
+  );
+  assert(
+    /engine_loading_settings/.test(systemPanel) &&
+      /set_engine_context_tokens/.test(systemPanel),
+    "The settings panel exposes the context window"
+  );
+
+  // The swap waits for the process to actually exit.
+  assert(
+    /terminate_and_wait/.test(libPerfRs) && /terminate_and_wait/.test(
+      readFileSync(resolve(root, "src-tauri/src/sidecars.rs"), "utf-8")
+    ),
+    "The model swap waits for the outgoing process to exit"
+  );
+  assert(
+    !/Wait 400 ms for OS memory release/.test(libPerfRs),
+    "The blind 400 ms sleep before a model swap is gone"
+  );
+
+  // ------------------------------------------------------------
   // SUMMARY
   // ------------------------------------------------------------
   console.log("\n============================================================");

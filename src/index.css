@@ -1819,6 +1819,39 @@ kbd {
   justify-content: space-between;
 }
 
+.loading-settings {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.loading-field {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.loading-field span {
+  font-size: 12px;
+  color: var(--text-dim);
+  min-width: 110px;
+}
+
+.loading-field select {
+  background: var(--bg-raised);
+  color: var(--text);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm, 6px);
+  padding: 6px 10px;
+  font-size: 12px;
+  font-family: inherit;
+}
+
+.loading-field select:disabled {
+  opacity: 0.5;
+}
+
 .audit-log-container {
   margin-top: 10px;
   max-height: 200px;

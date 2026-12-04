@@ -157,6 +157,14 @@ pub struct Engine {
     /// reading. This flag is what lets the reload stand down until the
     /// engine is quiet.
     generating: std::sync::atomic::AtomicBool,
+    /// Serialises the readiness probe.
+    ///
+    /// Two callers wait for the same event: `start_engine`, which wants
+    /// the status pill to be honest, and `ensure_engine`, which wants to
+    /// send the user's message. Both used to poll `/health` independently.
+    /// One poller is enough, and a second one is not free: it doubles the
+    /// request traffic against a process that is busy loading a model.
+    ready_probe: tokio::sync::Mutex<()>,
 }
 
 impl Engine {
@@ -177,6 +185,7 @@ impl Engine {
             last_activity: std::sync::atomic::AtomicI64::new(chrono::Utc::now().timestamp()),
             last_rate: RwLock::new(None),
             generating: std::sync::atomic::AtomicBool::new(false),
+            ready_probe: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -226,6 +235,17 @@ impl Engine {
     /// llama-server returns 503 while weights are still loading, which is the
     /// signal we use to distinguish `Loading` from `Ready`.
     pub async fn wait_until_ready(&self, max_wait: std::time::Duration) -> Result<()> {
+        // One poller at a time. The second caller — the one that is
+        // actually holding the user's message — waits here and is woken by
+        // the status change rather than issuing a second stream of health
+        // requests against a process that is busy mapping weights.
+        let _probe = self.ready_probe.lock().await;
+
+        // Somebody else already saw the model come up.
+        if self.status().await.state == EngineState::Ready {
+            return Ok(());
+        }
+
         let deadline = std::time::Instant::now() + max_wait;
 
         // Wait for the configuration to appear rather than treating its
@@ -250,6 +270,13 @@ impl Engine {
         };
 
         let url = format!("{}/health", cfg.base_url());
+
+        // The clock the poll schedule runs on starts when the health wait
+        // starts, not when the engine was spawned: the configuration poll
+        // above is a different question, and the fast phase of the
+        // schedule is about how long the *weights* still need.
+        let health_started = std::time::Instant::now();
+        let schedule = crate::loading::PollSchedule::DEFAULT;
 
         while std::time::Instant::now() < deadline {
             let current = self.status().await;
@@ -281,7 +308,7 @@ impl Engine {
                         .await;
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            tokio::time::sleep(schedule.delay(health_started.elapsed())).await;
         }
 
         self.set_status(EngineState::Error, "Engine did not become ready in time")
@@ -684,6 +711,125 @@ mod tests {
         assert_ne!(EngineState::Idle, EngineState::Loading);
         assert_ne!(EngineState::Idle, EngineState::Ready);
         assert_ne!(EngineState::Idle, EngineState::Error);
+    }
+
+    /// Serve `/health` with 503 until `ready_after` has passed, then 200.
+    ///
+    /// This is what `llama-server` does while it maps the weights: the
+    /// port is open, the endpoint answers, and the answer is "not yet".
+    /// Serve `/health` with 503 until `ready_after` has passed, then 200.
+    ///
+    /// This is what `llama-server` does while it maps the weights: the
+    /// port is open, the endpoint answers, and the answer is "not yet".
+    ///
+    /// Returns the port and the instant at which the server first
+    /// answered 200. The instant is recorded by the server itself rather
+    /// than computed from the caller's clock, so the measurement cannot
+    /// drift with the time it took to set the test up.
+    async fn mock_health_server(
+        ready_after: std::time::Duration,
+    ) -> (u16, Arc<std::sync::Mutex<Option<std::time::Instant>>>) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let ready_at: Arc<std::sync::Mutex<Option<std::time::Instant>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let flag = ready_at.clone();
+        let started = std::time::Instant::now();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let flag = flag.clone();
+                tokio::spawn(async move {
+                    let _ = read_request(&mut socket).await;
+                    let ready = started.elapsed() >= ready_after;
+                    if ready {
+                        let mut slot = flag.lock().expect("lock");
+                        if slot.is_none() {
+                            *slot = Some(std::time::Instant::now());
+                        }
+                    }
+                    let body = if ready {
+                        "{\"status\":\"ok\"}"
+                    } else {
+                        "{\"status\":\"loading\"}"
+                    };
+                    let status = if ready {
+                        "200 OK"
+                    } else {
+                        "503 Service Unavailable"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+
+        (port, ready_at)
+    }
+
+    #[tokio::test]
+    async fn readiness_is_noticed_quickly_after_the_model_is_loaded() {
+        // The whole point of the poll schedule.
+        //
+        // The engine used to ask `/health` every 700 ms, so it could not
+        // notice that the model was ready for up to 700 ms after the
+        // weights were actually in memory. That is dead time on every
+        // cold start, paid by the user waiting for the first answer.
+        //
+        // This stands up a server that behaves like llama-server does
+        // while loading — the port is open and the endpoint answers 503
+        // until the weights are mapped — and measures how long after the
+        // model actually became ready the engine noticed.
+        let ready_after = std::time::Duration::from_millis(300);
+        let (port, ready_at) = mock_health_server(ready_after).await;
+
+        let e = std::sync::Arc::new(Engine::new());
+        e.set_config(EngineConfig {
+            model_path: std::path::PathBuf::from("/nonexistent.gguf"),
+            host: "127.0.0.1".into(),
+            port,
+            auth_token: "t".into(),
+            ctx_size: 512,
+            threads: 1,
+        })
+        .await;
+
+        let r = e.wait_until_ready(std::time::Duration::from_secs(30)).await;
+        assert!(r.is_ok(), "the engine never noticed the model was ready");
+        let returned_at = std::time::Instant::now();
+
+        // When the server first answered 200.
+        let became_ready_at = ready_at
+            .lock()
+            .expect("lock")
+            .expect("the mock server never answered 200");
+
+        // The engine must not have returned before the model was ready.
+        assert!(
+            returned_at >= became_ready_at,
+            "the engine claimed readiness {}µs before the model was loaded",
+            (became_ready_at - returned_at).as_micros()
+        );
+
+        // And it must not have dawdled afterwards.
+        let dead_time = returned_at - became_ready_at;
+        assert!(
+            dead_time < std::time::Duration::from_millis(200),
+            "the engine waited {dead_time:?} after the model was ready; \
+             the old 700 ms poll was not actually fixed"
+        );
     }
 
     /// Read an HTTP request head and body off a socket.

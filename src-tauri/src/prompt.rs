@@ -23,6 +23,12 @@
 use crate::db;
 
 /// The engine's context window, in tokens (`--ctx-size 4096`).
+///
+/// This is the *default*. The window itself is configurable — a smaller
+/// one means a smaller KV cache and a faster load — so the prompt budget
+/// is computed from whatever the running engine was actually started
+/// with, via [`window_chars`]. This constant is the fallback for the
+/// moments when the engine has not been configured yet.
 pub const CONTEXT_WINDOW_TOKENS: usize = 4096;
 
 /// Characters per token, used to turn the token window into a character
@@ -33,6 +39,16 @@ pub const CHARS_PER_TOKEN: usize = 3;
 
 /// The whole prompt, in characters.
 pub const PROMPT_WINDOW_CHARS: usize = CONTEXT_WINDOW_TOKENS * CHARS_PER_TOKEN;
+
+/// The character budget for a given context window.
+///
+/// The prompt must fit the window the engine was actually started with.
+/// If the two could disagree, a prompt built for a 4096-token window
+/// would be rejected outright by an engine running with a smaller one —
+/// which is how the very first version of this failed.
+pub fn window_chars(context_tokens: usize) -> usize {
+    context_tokens * CHARS_PER_TOKEN
+}
 
 /// Characters reserved for what cannot be measured directly: the chat
 /// template's role markers, the sentences wrapped around the retrieved

@@ -2,6 +2,16 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 /**
+ * Context-window choices offered in the settings panel.
+ *
+ * These are the sizes the engine is actually good at. 4096 is the
+ * default: it is what the prompt builder was written and measured
+ * against, and it is enough for the question, the retrieved documents and
+ * a few turns of history.
+ */
+const CONTEXT_OPTIONS = [2048, 4096, 8192, 16384, 32768];
+
+/**
  * Shows what Orion detected about this machine, which tier it chose, and why.
  *
  * The reasoning is deliberately visible rather than hidden behind a spinner:
@@ -26,6 +36,7 @@ export default function SystemPanel({ onClose, onPersonaChanged }) {
   const [securityPosture, setSecurityPosture] = useState(null);
   const [stepdown, setStepdown] = useState(null);
   const [actionOptIn, setActionOptIn] = useState(null);
+  const [loading, setLoading] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
 
@@ -40,7 +51,7 @@ export default function SystemPanel({ onClose, onPersonaChanged }) {
   useEffect(() => {
     (async () => {
       try {
-        const [p, r, m, a, plist, actP, secP, optIn] = await Promise.all([
+        const [p, r, m, a, plist, actP, secP, optIn, load] = await Promise.all([
           invoke("hardware_profile"),
           invoke("tier_recommendation"),
           invoke("list_models"),
@@ -49,6 +60,7 @@ export default function SystemPanel({ onClose, onPersonaChanged }) {
           invoke("get_active_persona"),
           invoke("security_posture").catch(() => null),
           invoke("get_action_opt_in").catch(() => null),
+          invoke("engine_loading_settings").catch(() => null),
         ]);
         setProfile(p);
         setRec(r);
@@ -58,6 +70,7 @@ export default function SystemPanel({ onClose, onPersonaChanged }) {
         setActivePersona(actP);
         if (secP) setSecurityPosture(secP);
         if (optIn) setActionOptIn(optIn);
+        if (load) setLoading(load);
         refreshStepdown();
 
         // Load saved specialist preference from localStorage or active non-general persona
@@ -99,6 +112,17 @@ export default function SystemPanel({ onClose, onPersonaChanged }) {
     try {
       await invoke("set_auto_stepdown", { enabled });
       await refreshStepdown();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const setContextTokens = async (contextTokens) => {
+    setBusy(true);
+    try {
+      setLoading(await invoke("set_engine_context_tokens", { contextTokens }));
     } catch (e) {
       setError(String(e));
     } finally {
@@ -502,6 +526,37 @@ export default function SystemPanel({ onClose, onPersonaChanged }) {
             Models are downloaded separately with <code>scripts/fetch-model.sh</code>. Only
             permissively licensed weights are bundled in offline builds.
           </p>
+        </section>
+
+        <section>
+          <h3>Loading Performance</h3>
+          <p className="muted">
+            The context window is what the model can hold at once: your question, the documents
+            Orion retrieved, and the conversation so far. A smaller window means less memory to
+            reserve and a faster load; a larger one means more room to think.
+          </p>
+          <div className="loading-settings">
+            <label className="loading-field">
+              <span>Context window</span>
+              <select
+                value={loading?.context_tokens ?? 4096}
+                disabled={busy}
+                onChange={(e) => setContextTokens(Number(e.target.value))}
+              >
+                {CONTEXT_OPTIONS.map((n) => (
+                  <option key={n} value={n}>
+                    {n.toLocaleString()} tokens{n === 4096 ? " (default)" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="muted tiny">
+              {loading?.gpu_available
+                ? "A GPU was found, so the model is offloaded to it."
+                : "No GPU was found on this machine, so the model runs on the CPU."}{" "}
+              The change applies the next time the model is loaded.
+            </p>
+          </div>
         </section>
 
         <section>

@@ -31,6 +31,35 @@ use std::sync::Mutex;
 
 use tauri_plugin_shell::process::CommandChild;
 
+/// Wait until a process is no longer running, or the timeout expires.
+///
+/// Returns how long it actually took. A process that is already gone
+/// returns immediately — which is the common case, because the kill was
+/// issued a moment ago and the kernel does not take long to tear down an
+/// address space.
+fn wait_for_exit(pid: u32, timeout: std::time::Duration) -> std::time::Duration {
+    let started = std::time::Instant::now();
+    let pid = sysinfo::Pid::from_u32(pid);
+    let mut system = sysinfo::System::new();
+
+    loop {
+        // `refresh_processes` with `remove_dead_processes` prunes the
+        // table, so a process that has exited stops appearing.
+        system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+        if system.process(pid).is_none() {
+            return started.elapsed();
+        }
+        if started.elapsed() >= timeout {
+            tracing::warn!(
+                pid = pid.as_u32(),
+                "sidecar did not exit within the timeout"
+            );
+            return started.elapsed();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Tie child processes to this process at the OS level, on Windows.
 ///
 /// `shutdown()` only runs on a graceful exit. When Orion aborts — and it has,
@@ -205,6 +234,76 @@ impl SidecarRegistry {
         } else {
             false
         }
+    }
+
+    /// Terminate a sidecar and wait for the process to actually be gone.
+    ///
+    /// `terminate` fires the kill and returns. That is not the same as the
+    /// process having exited: the kernel still has to tear down its address
+    /// space, and until it does the model's pages are still resident. The
+    /// model swap used to paper over that with a fixed 400 ms sleep, which
+    /// was either too long (the process was gone in 20 ms) or too short
+    /// (the machine was still reclaiming 2 GB).
+    ///
+    /// Waiting for the truth costs nothing when the process dies quickly
+    /// and cannot be too short.
+    ///
+    /// Returns how long the wait took, or `None` when there was no such
+    /// sidecar.
+    pub fn terminate_and_wait(
+        &self,
+        target_name: &str,
+        timeout: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        let mut to_kill = None;
+        match self.children.lock() {
+            Ok(mut guard) => {
+                if let Some(pos) = guard.iter().position(|(name, _)| name == target_name) {
+                    to_kill = Some(guard.remove(pos));
+                }
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                if let Some(pos) = guard.iter().position(|(name, _)| name == target_name) {
+                    to_kill = Some(guard.remove(pos));
+                }
+            }
+        }
+        let (name, child) = to_kill?;
+        let pid = child.pid();
+        if let Err(e) = child.kill() {
+            tracing::warn!(sidecar = %name, pid, error = %e, "could not kill sidecar");
+            return Some(std::time::Duration::ZERO);
+        }
+
+        let waited = wait_for_exit(pid, timeout);
+        tracing::info!(sidecar = %name, pid, ?waited, "sidecar terminated");
+        Some(waited)
+    }
+
+    /// Drop a child from the registry without killing it.
+    ///
+    /// Used for processes that have already exited on their own — the
+    /// device probe, for instance. Keeping them in the list would mean
+    /// shutting down tries to kill something that is already dead.
+    pub fn unregister(&self, target_name: &str) -> bool {
+        let mut removed = false;
+        match self.children.lock() {
+            Ok(mut guard) => {
+                if let Some(pos) = guard.iter().position(|(name, _)| name == target_name) {
+                    guard.remove(pos);
+                    removed = true;
+                }
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                if let Some(pos) = guard.iter().position(|(name, _)| name == target_name) {
+                    guard.remove(pos);
+                    removed = true;
+                }
+            }
+        }
+        removed
     }
 
     /// Kill every registered child.

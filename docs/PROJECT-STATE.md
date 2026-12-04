@@ -43,8 +43,8 @@
 | **Target hardware** | 8.0 GB physical RAM, 5.72 GB usable after iGPU reservation |
 | **Hard ceiling** | ≤ 2.0 GiB resident model RAM; ≤ 3B quantized (Q4_K_M); one model in RAM at a time |
 | **Milestones** | M0–M10 complete, M9 and M10 deployed and certified |
-| **Rust tests** | **619 passed / 0 failed** (`cargo test --all`) |
-| **JS assertions** | **134 passed / 0 failed** (`node scripts/test-suite.mjs`) |
+| **Rust tests** | **640 passed / 0 failed** (`cargo test --all`) |
+| **JS assertions** | **147 passed / 0 failed** (`node scripts/test-suite.mjs`) |
 | **Lint** | 0 warnings, 0 errors (oxlint, 20 files) |
 | **Build** | Vite production bundle clean; Rust release binary builds (21 MB) |
 | **Dependency audit** | `cargo audit` exits 0 — no known vulnerabilities in any dependency |
@@ -52,9 +52,10 @@
 | **Retrieval quality** | **recall@8 0.674** over 459 chunks of real documentation against a live embedding model, against 0.488 for keyword search (§7.9). The 22-chunk gate suite is now saturated at 1.000 (§7.1) |
 | **Retrieval latency** | **13.0 ms** at 25,000 chunks, end to end (§7.6) |
 | **Model latency** | cold load **409 ms**, **31.6 tok/s** (Qwen2.5-0.5B Q4_K_M) on a 2-core host (§7.7) |
+| **Cold-start dead time** | **~318 ms → ~12 ms** mean, by polling `/health` at 25 ms instead of 700 ms (§7.11) |
 | **Voice latency** | **331 ms** text → speech, **1,058 ms** speech → text, **1,389 ms** round trip, measured against the shipping binaries (§7.5) |
 | **Security posture** | Two-domain capability broker, 0.0% BIPIA attack success rate, zero egress |
-| **Codebase** | 32,770 LOC Rust across 58 files; 9,046 LOC JS across 20 files |
+| **Codebase** | 33,966 LOC Rust across 59 files; 9,101 LOC JS across 20 files |
 
 **Current phase:** all milestones are delivered and verified. The next work is
 post-M10 hardening, the Tier 2–5 deployment progression, and the Production
@@ -962,8 +963,8 @@ milestones:
 | Category | Gate requirement | Status | Command |
 |---|---|---|---|
 | **Compilation and linting** | Oxlint 0 warnings / Vite clean build | **PASSED** | `npm run lint` · `npm run build` |
-| **Automated logic suite** | 134/134 unit assertions green | **PASSED** | `node scripts/test-suite.mjs` |
-| **Rust unit suite** | 619/619 unit tests green | **PASSED** | `cargo test --all` |
+| **Automated logic suite** | 147/147 unit assertions green | **PASSED** | `node scripts/test-suite.mjs` |
+| **Rust unit suite** | 640/640 unit tests green | **PASSED** | `cargo test --all` |
 | **Rust static analysis** | Clippy clean under `-D warnings` | **PASSED** | `cargo clippy --all-targets -- -D warnings` |
 | **Rust formatting** | `cargo fmt --check` clean | **PASSED** | `cargo fmt --all -- --check` |
 | **Dependency audit** | no known vulnerabilities in any dependency | **PASSED** | `cargo audit` — exits 0 |
@@ -982,7 +983,7 @@ milestones:
 | **Air-gap integrity** | 100% localhost `127.0.0.1` binding | **PASSED** | M10 egress verification |
 | **Native dependency closure** | 739 Debian packages, 10/10 pkg-config, 10/10 link libs, 0 dangling `.so` symlinks | **PASSED** | `scripts/setup-sysroot.sh` |
 | **Registry integrity** | Crate truncation detected by comparison against the `.crate` tarball | **PASSED** | `54b4f78` |
-| **Codebase size** | 32,770 LOC Rust (58 files), 9,046 LOC JS (20 files), 590 `#[test]` fns / 619 cases | **PASSED** | repository survey |
+| **Codebase size** | 33,966 LOC Rust (59 files), 9,101 LOC JS (20 files), 610 `#[test]` fns / 640 cases | **PASSED** | repository survey |
 | **Prompt budget** | the prompt always fits the 4,096-token window | **PASSED** | `cargo test --lib prompt::` — 11 tests |
 | **IPC contract** | every command the frontend invokes exists, and every argument matches | **PASSED** | `node scripts/check-ipc.mjs` — 84 commands registered, 66 invoked by the frontend, 20 events emitted |
 | **Desktop bundle, Debian** | `.deb` installs on Debian 13, application starts, engine reaches `Ready` | **PASSED** | `scripts/build-linux-bundle.sh` — 38,073,612 B, `install ok installed`, 588.7 ms cold start (§8.18) |
@@ -1511,6 +1512,148 @@ prompt did not grow while the number of facts it can carry doubled.
   prose written in one voice. A user's library — manuals, invoices, notes,
   scanned PDFs — is a different distribution, and these numbers are an
   upper bound on how the retrieval behaves there.
+
+---
+
+### 7.11 Cold-start dead time, and the loading policy (M0, M1)
+
+The model takes seconds to load. That part is the disk. What was
+measured here is the part that is *not* the disk: the time between the
+weights being in memory and Orion noticing.
+
+#### 7.11.1 The readiness poll was a 700 ms metronome
+
+`Engine::wait_until_ready` asked `llama-server` `/health` every 700 ms.
+A fixed-interval poller can only notice readiness at a tick boundary, so
+every cold start paid, on average, half an interval of dead time.
+
+Measured against 21 real loads of the default 3B model on a 2-core host
+(5.4 s–13.5 s):
+
+| poll interval | mean dead time | worst case |
+|---------------|----------------|------------|
+| **700 ms (before)** | **318 ms** | 677 ms |
+| 250 ms | 121 ms | 242 ms |
+| 100 ms | 47 ms | 95 ms |
+| 50 ms | 23 ms | 49 ms |
+| **25 ms (after)** | **12 ms** | 24 ms |
+
+The schedule now in `src-tauri/src/loading.rs` polls at 25 ms for the
+first two seconds of a wait and at 100 ms after that: a fast model is
+detected within 25 ms of being ready, and a slow one is not polled hard
+enough to matter. **This is the only saving in this section that does
+not depend on the hardware.**
+
+There was a second poller. `start_engine` waited for readiness so the
+status pill would be honest, and `ensure_engine` waited for the same
+event so the user's message could be sent — two independent `/health`
+pollers against a process that was busy mapping weights. The engine now
+serialises them behind one probe.
+
+#### 7.11.2 Two cold loads, one disk
+
+Orion runs two `llama-server` processes: the chat model, and a small
+embedding model for semantic search. They started together, at launch,
+and competed for the same disk and the same cores.
+
+| | chat model time-to-ready |
+|---|---|
+| chat model alone | 7 884 ms |
+| chat model + concurrent embedder | 8 340 ms |
+
+**The race cost the chat model ~456 ms (+5.8%).** The embedder now
+waits: it starts once the chat model is up, or after thirty seconds in
+which no message was sent, so that somebody who only ever searches
+their documents still gets semantic search.
+
+#### 7.11.3 The flags were not the problem
+
+A sweep over context size, batch size and offload layers was run
+against the real 3B model on the development host. **No configuration
+was distinguishable from the noise:**
+
+| configuration | median | min | max |
+|---------------|--------|-----|-----|
+| ctx 4096, batch 512, ubatch 128 (before) | 8 729 ms | 5 366 ms | 13 508 ms |
+| ctx 4096, batch 256, ubatch 64 | 9 321 ms | 5 792 ms | 12 623 ms |
+| ctx 2048, batch 256, ubatch 64 | 8 044 ms | 5 705 ms | 13 128 ms |
+| ctx 4096, batch 512, ubatch 128, ngl 0 | 8 364 ms | 7 625 ms | 10 674 ms |
+| ctx 4096, batch 2048, ubatch 512 | 8 685 ms | 6 590 ms | 13 551 ms |
+
+The spread is 2.5× and it is not the configuration. The development host
+has 2 GiB of RAM and the model is 2.1 GiB, so the page cache cannot hold
+it and every load is a full disk read under memory pressure. The batch
+and ubatch sizes were therefore **left where they were**: on a machine
+that can hold the model in cache the flag choice is worth tens of
+milliseconds against a load that takes about a second, and the
+deterministic buffer sizes it does change (37.6 MiB of compute buffer)
+do not move the needle against a disk-bound load.
+
+This is the honest result, and it is why the changes are about dead
+time and contention rather than about tuning numbers nobody can
+reproduce.
+
+#### 7.11.4 GPU offload is now conditional
+
+The engine passed `-ngl 99` unconditionally: *put all 37 layers in
+VRAM*. On a machine with no GPU backend that is a request the build
+cannot honour, and on a machine with a broken GPU driver it is fatal —
+the sidecar aborts before the model is ever mapped.
+
+`llama-server --list-devices` enumerates the backends the binary was
+actually built with and the devices it can actually reach. Orion runs
+it once at launch (17 ms, off the critical path), caches the answer,
+and asks for offload only when there is something to offload to. If
+the probe cannot run, the answer is CPU: CPU is always correct, it is
+only slower.
+
+#### 7.11.5 The context window is a setting, and the prompt follows it
+
+The context window was a constant buried in the spawn code. It is now a
+setting — **System → Loading Performance** — clamped to
+[1024, 32768], defaulting to 4096.
+
+The default is unchanged, deliberately: 4096 is what the prompt builder
+was written and measured against, and dropping it silently would cost
+the model room for retrieved documents and history. What changed is
+that the prompt budget is now derived from the window the engine was
+*actually started with* (`prompt::window_chars`), so a prompt built
+for a wide window can never be sent to an engine running with a
+narrower one — which is how the model rejects a request outright
+rather than answering it.
+
+#### 7.11.6 The model swap no longer sleeps for a guess
+
+Unloading the general model before mapping the specialist was followed
+by a fixed 400 ms sleep "for OS memory release". A sleep cannot be
+right in both directions: longer than the machine needs when the
+process exits in 20 ms, shorter than the machine needs when the kernel
+is still reclaiming 2 GiB. The engine now kills the outgoing process
+and waits for it to actually exit, bounded by a five-second timeout.
+
+#### 7.11.7 Harness
+
+Two harnesses were added, both of which warm the page cache first,
+interleave repetitions so that a slow patch of the machine cannot
+favour whichever configuration runs first, and report medians:
+
+* `scripts/bench-load-flags.py` — cold-load latency per flag configuration.
+* `scripts/bench-embed-contention.py` — chat model alone vs chat model
+  with a concurrent embedding-sidecar load.
+
+#### 7.11.8 What is still unknown
+
+* Every number in this section was taken on a host with 2 GiB of RAM
+  and a 2.1 GiB model. The measurements should be re-taken on a machine
+  with 8 GiB or more, where the model fits in the page cache and the
+  flags finally matter.
+* The swap path still reloads a model from disk. Keeping two models
+  resident would remove the cold load entirely, and would also double
+  the memory Orion holds — which is the thing the lazy start exists to
+  avoid.
+
+Full detail, including the raw tables and the reproduction commands, is
+in [`docs/PERFORMANCE.md`](PERFORMANCE.md).
 
 ---
 

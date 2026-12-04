@@ -37,10 +37,14 @@ for an explicit list of what is *not* yet verified.
 | M9 | Desktop control + reversible writes | ✅ built and verified |
 | M10 | Sandboxed execution + **public release** | ✅ built and certified; zero egress |
 
-**Verification:** 619 Rust tests, 134 JS assertions, 0 lint warnings, and a
+**Verification:** 640 Rust tests, 147 JS assertions, 0 lint warnings, and a
 dependency audit that reports no known vulnerabilities. Model latency measured
 at 31.6 tok/s (0.5B) and 11.9 tok/s (1.5B) on a 2-core host; retrieval is
-13.0 ms end to end at 25,000 chunks.
+13.0 ms end to end at 25,000 chunks. Cold starts were re-measured and
+re-engineered: the readiness poll no longer sits idle for up to 700 ms after
+the model is already loaded, the embedding sidecar no longer races the chat
+model for the disk, and GPU offload is requested only where a device exists.
+See [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
 
 ---
 
@@ -189,6 +193,7 @@ means the same thing today as it does tomorrow.
 | [`docs/PROJECT-STATE.md`](docs/PROJECT-STATE.md) | **Master state record** — milestones, verification, measured results, defect history, decisions, known gaps |
 | [`docs/ORION-PLAN.md`](docs/ORION-PLAN.md) | Full plan, scope, milestones |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System design |
+| [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) | Model loading: how long a cold start takes, what it is made of, what was measured |
 | [`docs/SECURITY.md`](docs/SECURITY.md) | Threat model |
 | [`SECURITY.md`](SECURITY.md) | How to report a vulnerability |
 
