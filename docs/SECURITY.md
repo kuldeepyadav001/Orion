@@ -12,6 +12,35 @@ dangerous.
 
 **The lesson: sanitisation is not a boundary. Isolation is.**
 
+> ### ⚠️ Current state of the controls below
+>
+> The architecture described in this document is the **target**, and the
+> **capability broker is not yet in the production path**. A full assessment of
+> the gap — including an executable proof-of-concept for each finding — is in
+> [`AUTOMATION-REDESIGN.md`](docs/AUTOMATION-REDESIGN.md).
+>
+> Stated plainly, because an overclaiming threat model is its own security
+> problem:
+>
+> - `CapabilityBroker::evaluate` — the tier assignment, the domain firewall, the
+>   path containment and the confirmation tickets — has **zero production
+>   callers**. It is fully implemented and fully tested, and it is not in the
+>   path of any action Orion takes.
+> - The autonomous desktop hook and the eight `desktop_*` commands reach the
+>   operating system with only the **global action opt-in** in front of them.
+>   The opt-in is real and it is off by default; there is no tier, no ticket
+>   and no confirmation behind it.
+> - `broker_confirm_ticket` confirms a ticket and returns a **string**. It does
+>   not dispatch the action, so the exactly-once dispatch contract does not yet
+>   exist.
+> - The browser driver performs outbound HTTP requests, and
+>   `browser_snapshot` — which performs one — is **not** covered by the action
+>   opt-in.
+>
+> Every claim further down that says a control "is enforced" should be read as
+> "is implemented in `broker/`, and is not yet wired to a production path".
+> Section 9 lists the exact corrections.
+
 ---
 
 ## 1. The core rule — two domains that never touch
@@ -88,8 +117,9 @@ Implemented today:
 - CI blocks committed credentials and model weights.
 - **Capability broker** (`src-tauri/src/broker/`): tiered capabilities T0-T3 plus
   `BLOCKED`, an allowlist, path rules, and an **append-only audit log** in an immutable
-  SQLite WAL with an **undo journal**. Document/action separation is enforced at the
-  broker, not at the call site.
+  SQLite WAL with an **undo journal**. Document/action separation is *designed* to be
+  enforced at the broker, not at the call site — **but the broker is not in the
+  call path yet** (see the notice at the top of this document).
 - **PIN screen lock** — salted SHA-256, never stored in the clear.
 - **Actions off by default** — a global opt-in (`src-tauri/src/actions.rs`)
   with an explicit warning screen at first launch. Until the user accepts
@@ -97,20 +127,35 @@ Implemented today:
   open a window, drive the browser, reach the network, write a file or
   touch their mail. Opting in does not bypass the tiers below: it means
   actions may be *attempted*, not that they are *allowed*.
+  **Known exception:** `desktop_execute_plan` and `browser_snapshot` are not
+  covered by the opt-in today, and are listed in `PROJECT-STATE.md` §11.
 - **Isolated browser profile** (`~/.orion/browser_profile`) and a JobObject with
   `KILL_ON_JOB_CLOSE` on Windows, so a browser crash cannot outlive the app.
+  **Not yet implemented** — the M8 driver performs an HTTP fetch and converts
+  the HTML to accessibility nodes; it launches no browser process, creates no
+  profile and no JobObject.
 - **Zero-egress certification** for the agent's tool path, and **0/250** attack success
   rate on the BIPIA indirect-prompt-injection suite.
 
 Still open:
 
+- **The broker is not in the production path.** `CapabilityBroker::evaluate` has zero
+  production callers; the desktop automation path and the direct `desktop_*` commands
+  reach the operating system behind the global opt-in alone.
 - The broker's tier enforcement is implemented and tested, but the **undo journal does
   not yet restore external side effects** (a file deleted through the broker is recorded,
   not restored).
 - OS-level sandboxing is delegated to the platform (`JobObject` on Windows); a
   Linux `seccomp`/`bubblewrap` equivalent is not implemented.
+- **The desktop launcher can execute arbitrary programs.** The generic
+  "open *X*" branch passes the user's words to the OS launcher unfiltered. On Linux
+  this is `Command::new(program).args(args)`; on Windows it is `cmd /C start "" <target>`.
+  Proven executable — see `AUTOMATION-REDESIGN.md` §5.1, POC-1/POC-2/POC-4.
+- **`desktop_execute_plan` is not covered by the action opt-in**, and
+  `browser_snapshot` performs an outbound HTTP request without one.
 
-**No action or tool capability ships without the broker in the path.**
+**Target state: no action or tool capability ships without the broker in the path.**
+Today that is not yet true, and this document no longer claims it is.
 
 ---
 
@@ -122,12 +167,18 @@ characters are stripped before the model sees anything. Links are never auto-fol
 remote images are never fetched. Attachments are quarantined. **Orion drafts replies; the
 user sends them.** There is no auto-send path.
 
-**Browser (M8).** Runs in a dedicated Orion profile — never the user's logged-in one, so
-session cookies and banking tabs are out of reach. Domain allowlist, off by default. Page
-content cannot trigger a new tool call. No credential field is ever auto-filled.
+**Browser (M8).** *Target:* runs in a dedicated Orion profile — never the user's
+logged-in one, so session cookies and banking tabs are out of reach, with a domain
+allowlist, off by default. Page content cannot trigger a new tool call. No credential
+field is ever auto-filled. **Today:** the driver performs a plain HTTP fetch and
+converts the HTML to accessibility nodes; there is no profile, no allowlist and no
+browser process.
 
 **Voice (M4).** Speech from the user's microphone is trusted input. Audio decoded from a
-file or video is untrusted and cannot reach the action domain.
+file or video is untrusted and cannot reach the action domain. **Today the trust is
+unearned:** there is no wake word and no speaker verification — the voice-activity
+detector alone starts a capture — so ambient speech in the room is treated as a
+trusted instruction. See `AUTOMATION-REDESIGN.md` §5.2 (V-1, V-2) and §6.4.
 
 **Model weights.** Only permissively licensed models (Apache-2.0 / MIT) are bundled.
 Downloads are checksum-verified.

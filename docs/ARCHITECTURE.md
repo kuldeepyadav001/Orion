@@ -45,15 +45,20 @@
 | `residency.rs` | | Model residency, persona routing, sequential swap |
 | `persona.rs` | | Persona registry and prompt assembly |
 | `voice/` | M4 | Audio capture, Whisper STT, Piper TTS, wake word |
-| `broker/` | M5 | Capability tiers, allowlist, audit log, undo journal, path rules |
+| `broker/` | M5 | Capability tiers, allowlist, audit log, undo journal, path rules — **implemented and tested, but not yet in the production action path** |
 | `search.rs` | | Web search for live answers |
 | `email/` | M7 | IMAP sync and SMTP send |
-| `browser/` | M8 | Isolated browser profile and accessibility-tree driver |
-| `automation/` | M9 | OS UI automation |
+| `browser/` | M8 | Accessibility-tree driver over HTTP fetch — **not yet a browser process** |
+| `automation/` | M9 | OS UI automation: keyword detector, platform driver, synthesized accessibility tree |
 
 Every module listed above exists in the tree. The remaining work is
 measurement and polish, not scaffolding — see the gap ledger in
 [`PROJECT-STATE.md`](PROJECT-STATE.md) §11.
+
+**Exception.** The voice-driven desktop automation path is *not* measurement and
+polish. It has an assessment, a proof-of-concept suite and a staged plan of its
+own in [`AUTOMATION-REDESIGN.md`](AUTOMATION-REDESIGN.md). Read that before
+relying on anything in `automation/` or `broker/`.
 
 ## Data flow — a chat turn
 
@@ -75,6 +80,10 @@ Cancellation sets an atomic flag the stream loop checks per chunk.
 1. **The webview is untrusted.** Every capability is an explicit command.
 2. **The sidecar is unreachable off-machine.** Loopback, ephemeral port, per-session token.
 3. **Untrusted content never reaches a tool-capable context.** (Enforced from M5.)
+   — *Held today by construction rather than by enforcement: the domain
+   firewall lives in `broker/domain.rs` and is applied by
+   `CapabilityBroker::evaluate`, which is not yet in the production action
+   path. See `AUTOMATION-REDESIGN.md`.*
 4. **Schema changes go through the migration ladder.** Never `CREATE TABLE IF NOT EXISTS`.
 5. **One database file.** Backup = copy; uninstall = delete a folder.
 

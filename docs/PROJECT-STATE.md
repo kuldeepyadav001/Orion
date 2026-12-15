@@ -2608,6 +2608,12 @@ importing a document, indexing it, searching it, reading mail — stays
 available, because a user who declined actions still expects Orion to be
 useful for the thing they installed it for.
 
+**The list of fifteen is hand-maintained in `scripts/test-suite.mjs` and has
+drifted.** `desktop_execute_plan` (a multi-step desktop workflow: launch,
+type, click, hotkey, close) is not covered by the opt-in at all, and
+`browser_snapshot` performs an outbound HTTP request without one. Both are
+recorded in §11 and are Phase 0 work in `AUTOMATION-REDESIGN.md`.
+
 Two paths act *without the user clicking anything*, and both are gated
 explicitly, because they are the ones that would otherwise be invisible:
 the autonomous desktop hook in `send_message` (which launches Calculator
@@ -2618,6 +2624,20 @@ Opting in does **not** weaken the broker. The tier system, the confirmation
 tickets, the path containment and the permanently-blocked tier all still
 apply afterwards. Opting in means actions may be *attempted*; it does not
 mean they are *allowed*.
+
+> ### ⚠️ Correction — this paragraph described the target, not the current tree
+>
+> As of `45b6ce8` the broker is **not** in the path of any action Orion takes.
+> `CapabilityBroker::evaluate` has zero production callers, and
+> `broker_confirm_ticket` confirms a ticket and returns a string without
+> dispatching the action. The desktop automation path is gated by the opt-in
+> alone, and two commands (`desktop_execute_plan`, `browser_snapshot`) are not
+> gated by it at all.
+>
+> The opt-in is real, it is off by default, and it does stop the desktop path.
+> What it does not yet do is sit *behind* a tier system. The assessment, the
+> executable proof-of-concept for each finding, and the staged plan to close
+> the gap are in [`AUTOMATION-REDESIGN.md`](AUTOMATION-REDESIGN.md).
 
 ---
 
@@ -2726,6 +2746,125 @@ document.
   the TTS path was found to be *entirely broken* without espeak-ng's
   phoneme tables — fixed in §8.14.
 
+### From M9 — desktop automation and the voice-driven path
+
+Added 2026-09-21 from a full assessment of the automation stack
+([`AUTOMATION-REDESIGN.md`](AUTOMATION-REDESIGN.md)). That document carries the
+complete register, the evidence and the staged plan; what follows is the
+ledger view. Every entry marked **proved** was reproduced by an executable
+proof-of-concept against the unmodified tree.
+
+**Safety and authorization**
+
+- **Arbitrary program execution through the desktop launcher — proved.** The
+  generic "open *X*" branch passes the user's words to the OS launcher
+  unfiltered: on Linux `Command::new(program).args(args)`, on Windows
+  `cmd /C start "" <target>`. A spoken or typed sentence is enough.
+  *(POC-1, POC-2, POC-4)*
+- **`desktop_execute_plan` is not gated by the action opt-in.** Every sibling
+  `desktop_*` command is; this one was missed. It launches, types, clicks,
+  hotkeys and closes windows with actions turned off.
+- **`CapabilityBroker::evaluate` has zero production callers.** The tier
+  system, the domain firewall, the path containment and the confirmation
+  tickets are all implemented and tested, and none of them are in the path of
+  any action Orion takes.
+- **Confirmed tickets do not dispatch.** `broker_confirm_ticket` returns
+  `action.target_summary()` — a string. There is no exactly-once dispatch
+  contract, and no `Pending → Claimed → Executed` ticket lifecycle.
+- **`ActionKind` cannot represent two desktop capabilities.**
+  `DesktopFocusWindow` and `DesktopCloseWindow` do not exist, so they cannot
+  be tiered at all; there is no variant for a multi-step plan either.
+- **Tier assignments do not match what the code does.** `DesktopLaunchApp` is
+  T2 but is effectively `ExecuteCommand` (T3) on Linux; `BrowserNavigate` and
+  `BrowserSnapshot` are T0/T2 but are outbound network requests (T3).
+- **Shell and script injection.** Windows window targeting interpolates the
+  user's words into a PowerShell single-quoted string (unescaped `'`); typing
+  interpolates into a PowerShell double-quoted string (unescaped `$(…)`);
+  launching goes through `cmd /C`, which re-parses `&`, `&&` and `|`.
+- **Linux close is `pkill -f <user words>`** — a full-command-line pattern
+  match across every process on the machine. *(POC-6)*
+- **Audit records are unreliable.** The `desktop_*` commands write
+  `outcome = 'ALLOWED'` and `domain = 'trusted'` unconditionally, before the
+  action runs. A failed action is recorded as allowed.
+- **The domain firewall is not consulted.** The detector runs on the raw user
+  string; `Directive` and `DomainSource` exist but never gate anything.
+
+**Voice understanding**
+
+- **The VAD is the wake word.** `Listener::push_block` moves `Waiting →
+  Recording` on speech alone, so any conversation in the room is captured,
+  transcribed and sent as a command. There is no wake-word model and no
+  speaker verification.
+- **No confidence reaches the action layer.** `Transcript` carries only
+  `{ text, elapsed_ms }`; whisper.cpp's segment probability is discarded, and
+  the Web Speech path discards `results[i][0].confidence`. A misheard word is
+  indistinguishable from a typed one.
+- **No alternatives, no disambiguation.** The n-best list is dropped, so a
+  misrecognition cannot be caught before it acts.
+- **Voice has no distinct authority.** `sendMessage(text, isVoice)` uses the
+  flag for text-to-speech and a source label, nothing else. Voice and typed
+  input are indistinguishable to every downstream component.
+
+**Intent and planning**
+
+- **The detector has no intent model.** Eight branches of substring matching
+  stand in for intent recognition.
+- **Questions are hijacked.** Branch 1 requires no verb, so "explain how a
+  calculator works" opens Calculator and answers *"I have opened Calculator on
+  your screen ready for your calculations."* The model never sees the
+  question. Six of ten benign sentences in the POC corpus fire. *(POC-3,
+  POC-8)*
+- **The only guard on the generic branch is a 35-character cap** — not an
+  allowlist.
+- **Argument extraction is positional**, searching for the literal markers
+  `write down`/`write`/`paste`/`type`, so "write down the notes and then
+  close it" types the whole tail.
+- **The arithmetic evaluator ignores operator precedence.** "10 + 5 * 2" is
+  answered as 10. *(POC-7)*
+- **No plan execution.** `execute_action_plan` exists but its only producer is
+  a hand-assembled frontend form; there are no preconditions, no verification
+  and no recovery.
+
+**Accessibility and perception**
+
+- **Perception is synthetic on every platform.** Windows enumerates real
+  top-level windows but fabricates their rectangles and synthesizes a
+  two-entry control tree; macOS and Linux return a static literal desktop that
+  is identical on every call.
+- **The active window is guessed** from `Get-Process` enumeration order, not
+  from the foreground handle.
+- **Unknown element references silently click `[200, 200]`.** There is no
+  "element not found". *(POC-5)*
+- **References are positional and unstable** (`@d0`, `@d1`, … by enumeration
+  index), with no re-resolution and no staleness check.
+
+**Execution and platform support**
+
+- **Every Linux and macOS interaction is a silent no-op.** `focus`, `close`,
+  `click`, `type` and `hotkey` all call `xdotool`, which is not installed, is
+  not a declared dependency in any installer, and cannot exist on macOS. The
+  `Result` is discarded and the function returns a success-shaped string.
+- **Success is inferred from `spawn()`**, not from effect, and fixed
+  `sleep(300ms)`/`sleep(400ms)` calls precede focus and typing.
+- **`SendKeys` metacharacters are not escaped**, so "1+1" is typed as SHIFT+1
+  then 1.
+- **There is no platform abstraction.** `cfg(target_os)` branches inside one
+  function; macOS inherits the Linux `xdotool` branch.
+- **The browser driver (M8) is an HTTP fetch, not a browser.** It launches no
+  process, opens no CDP connection, has no domain allowlist, creates no
+  profile and no JobObject.
+
+**Verification**
+
+- **CI reported 640/640 Rust and 147/147 JS green while all eight
+  proof-of-concept defects were live.** The automation module's tests cover
+  only pure functions; `driver.rs` has **zero** tests, and nothing asserts
+  that an action had an effect.
+- **The gated-command list is hand-maintained in `scripts/test-suite.mjs`**,
+  which is how `desktop_execute_plan` escaped the gate.
+- **No behavioural test can reach an OS**, because CI has no display. The
+  redesign needs an injectable backend so the same assertions run headlessly.
+
 ### Cross-cutting
 
 - The retrieval comparison is now **statistically supported** for the headline
@@ -2771,6 +2910,7 @@ These are reference material, not state, and are maintained separately:
 | Document | What it covers |
 |---|---|
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Component architecture and data flow. |
+| [`AUTOMATION-REDESIGN.md`](AUTOMATION-REDESIGN.md) | Assessment, target architecture and staged plan for voice-driven desktop automation. |
 | [`SECURITY.md`](SECURITY.md) | The threat model and security controls. |
 | [`RUNNING-IT.md`](RUNNING-IT.md) | How to build, install and run Orion. |
 | [`ORION-PLAN.md`](ORION-PLAN.md) | The forward-looking product and architecture plan. |
