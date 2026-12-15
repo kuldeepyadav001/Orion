@@ -519,6 +519,9 @@ works" gets answered by the model; `10 + 5 * 2` = 20.
 This section was added when Phase 2 landed. It is the honest record: what
 the code does, what the numbers are, and what was *not* proven.
 
+The run-by-run record of the gates and the live acceptance results is in
+[`PHASE-2-VERIFICATION.md`](PHASE-2-VERIFICATION.md).
+
 ### 11.1 The intent step
 
 The keyword matcher is gone. `src-tauri/src/automation/plan.rs` was deleted,
