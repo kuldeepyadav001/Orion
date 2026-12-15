@@ -855,7 +855,153 @@ async function runTests() {
     "The frontend can read and record the action opt-in decision"
   );
 
-  // Every action-performing command must pass through the gate.
+  // Every registered command must be accounted for.
+  //
+  // The previous check listed the gated commands by hand, and the list
+  // drifted: `desktop_execute_plan` was never on it, and that command ran
+  // desktop workflows with actions turned off. A hand-maintained list only
+  // catches the mistakes somebody remembered to write down.
+  //
+  // This one is a partition. Every command registered in lib.rs must either
+  // pass through the gate, or appear in DOES_NOT_ACT with a reason. A new
+  // command that is neither fails the suite, so nothing can be forgotten.
+  const registered = [
+    ...actionsLib.matchAll(
+      /\.invoke_handler\(tauri::generate_handler!\[([\s\S]*?)\]\)/g
+    ),
+  ]
+    .flatMap((m) => m[1].split(","))
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  // Commands that reach outside Orion but are deliberately not gated, each
+  // with the reason it is safe. Adding a command here is a deliberate act.
+  const DOES_NOT_ACT = {
+    // --- engine and model ------------------------------------------------
+    engine_status: "reads the engine's own state",
+    engine_loading_settings: "reads the loading policy",
+    set_engine_context_tokens: "changes a setting inside Orion",
+    cancel_generation: "stops Orion's own generation",
+    hardware_profile: "reads the machine's own hardware",
+    tier_recommendation: "reads the machine's own hardware",
+    list_models: "lists the local model catalogue",
+    active_tier: "reads the active tier",
+    set_active_tier: "changes Orion's own tier selection",
+    stepdown_status: "reads the step-down state",
+    set_auto_stepdown: "changes Orion's own policy",
+    reset_tier_selection: "changes Orion's own selection",
+    accept_stepdown: "accepts a model change inside Orion",
+    dismiss_stepdown: "dismisses a model change inside Orion",
+    active_model_info: "reads the loaded model",
+    check_resource_status: "reads a download's progress",
+    start_resource_download: "downloads a model into Orion's own models directory",
+    cancel_resource_download: "stops a download into Orion's own models directory",
+
+    // --- chat and sessions ------------------------------------------------
+    send_message:
+      "gates internally on the action opt-in before the autonomous desktop and web-search hooks",
+    list_sessions: "lists Orion's own sessions",
+    get_active_session_id: "reads Orion's own session id",
+    get_session_messages: "reads Orion's own messages",
+    create_new_session: "writes to Orion's own database",
+    switch_session: "changes Orion's own session",
+    rename_session: "writes to Orion's own database",
+    delete_session: "writes to Orion's own database",
+    clear_session_messages: "writes to Orion's own database",
+
+    // --- library ----------------------------------------------------------
+    add_documents: "imports files into Orion's own library",
+    library_status: "reads the library index",
+    forget_document: "removes a document from Orion's own library",
+    preview_retrieval: "queries Orion's own index",
+    list_documents: "lists Orion's own library",
+    list_generated_documents: "lists Orion's own generated files",
+    assess_dropped_files: "inspects a dropped file without acting on it",
+
+    // --- voice ------------------------------------------------------------
+    voice_status: "reads the microphone state",
+    voice_start: "opens the microphone; the transcript still has to clear the intent layer",
+    voice_stop: "closes the microphone",
+    voice_trigger: "starts a capture; the transcript still has to clear the intent layer",
+    voice_poll: "feeds a level into the listener; produces no request of its own",
+    voice_tts_status: "reads the speech synthesiser state",
+    voice_speak: "speaks text locally through the bundled synthesiser",
+
+    // --- broker -----------------------------------------------------------
+    broker_audit_log: "reads the audit log",
+    broker_undo_history: "reads the undo journal",
+    broker_rollback: "restores a file inside Orion's own workspace",
+    broker_confirm_ticket: "confirms a ticket inside Orion; it dispatches nothing",
+    broker_reject_ticket: "discards a ticket",
+
+    // --- personas, onboarding and the lock ---------------------------------
+    get_active_persona: "reads Orion's own persona",
+    set_active_persona: "changes Orion's own persona",
+    list_personas: "lists Orion's own personas",
+    hotkey_label: "returns a label for the global shortcut",
+    get_onboarding_status: "reads Orion's own onboarding state",
+    complete_onboarding: "writes to Orion's own database",
+    lock_status: "reads the lock state",
+    unlock_with_passcode: "unlocks Orion",
+    set_master_lock: "writes to Orion's own database",
+    remove_master_lock: "writes to Orion's own database",
+    lock_app_now: "locks Orion",
+    security_posture: "reports Orion's own security posture",
+
+    // --- the opt-in itself ------------------------------------------------
+    // The switch cannot be behind itself. `set_action_opt_in` records the
+    // user's own decision, and `actions.rs` refuses to enable actions
+    // unless the warning screen was acknowledged.
+    get_action_opt_in: "reads the action opt-in decision",
+    set_action_opt_in: "records the user's own decision about actions",
+
+    // --- mail --------------------------------------------------------------
+    list_inbox_emails: "lists mail Orion has already synced into its own database",
+    get_inbox_email: "reads a mail body Orion has already synced into its own database",
+    triage_inbox_email: "writes a triage label into Orion's own database",
+    mark_inbox_email_read: "records a read flag in Orion's own database",
+    import_eml_emails: "imports a local file into Orion's own library",
+    list_email_accounts: "lists the mail accounts Orion is configured for",
+
+    // --- browser -----------------------------------------------------------
+    browser_status: "reads Orion's own browser state; makes no request",
+    browser_close: "clears Orion's own browser state; makes no request",
+  };
+
+  const ungated = [];
+  for (const cmd of registered) {
+    const start = actionsLib.indexOf(`async fn ${cmd}(`);
+    if (start === -1) continue;
+    const body = actionsLib.slice(start);
+    const next = body.slice(1).search(/\n#\[tauri::command\]|\nasync fn \w+\(/);
+    const scoped = next === -1 ? body : body.slice(0, next + 1);
+    if (!/require_action_opt_in\(&state, "[a-z_]+"\)\.await\?/.test(scoped)) {
+      ungated.push(cmd);
+    }
+  }
+
+  for (const cmd of ungated) {
+    assert(
+      Object.prototype.hasOwnProperty.call(DOES_NOT_ACT, cmd),
+      `The ${cmd} command is neither gated by the action opt-in nor listed in DOES_NOT_ACT. ` +
+        `Every registered command must be accounted for: either it acts, and is gated, or it does not, and says why here.`
+    );
+  }
+
+  for (const cmd of Object.keys(DOES_NOT_ACT)) {
+    assert(
+      registered.includes(cmd),
+      `DOES_NOT_ACT lists ${cmd}, which is not a registered command. Remove the stale entry.`
+    );
+  }
+
+  assert(
+    ungated.length <= Object.keys(DOES_NOT_ACT).length,
+    "The gate partition does not add up"
+  );
+
+  // The commands that must be gated, named explicitly so that removing the
+  // gate from any of them is a loud failure rather than a silent one.
   const gatedCommands = [
     "desktop_launch_app",
     "desktop_click",
@@ -863,7 +1009,10 @@ async function runTests() {
     "desktop_hotkey",
     "desktop_focus_window",
     "desktop_close_window",
+    "desktop_snapshot",
+    "desktop_execute_plan",
     "browser_navigate",
+    "browser_snapshot",
     "browse_and_summarize",
     "web_search",
     "save_generated_document",
@@ -881,6 +1030,51 @@ async function runTests() {
       `The ${cmd} command is gated by the global action opt-in`
     );
   }
+
+  // No shell may be used to run anything the user influenced.
+  //
+  // `cmd /C start "" <target>` and `pkill -f <target>` were both in the tree
+  // and both were reproduced against the real tree. The first lets `cmd.exe`
+  // re-parse the argument list as a command line; the second pattern-kills
+  // every process whose command line contains the text. A file path with an
+  // ampersand in it was enough.
+  const shellBans = [
+    { pattern: /Command::new\("cmd"\)\s*\.args\(\[\s*"\/C"/, why: "cmd /C re-parses its argument list as a command line" },
+    { pattern: /Command::new\("pkill"\)/, why: "pkill -f matches the full command line of every process" },
+    { pattern: /Command::new\("sh"\)\s*\.arg\("-c"\)/, why: "sh -c runs its argument as a script" },
+    { pattern: /Command::new\("bash"\)\s*\.arg\("-c"\)/, why: "bash -c runs its argument as a script" },
+  ];
+  for (const { pattern, why } of shellBans) {
+    assert(
+      !pattern.test(actionsLib),
+      `lib.rs must not shell out to run user-influenced text — ${why}`
+    );
+  }
+
+  // The launcher resolves through the allowlist, so an arbitrary program
+  // name can never reach the operating system, and a launch failure is
+  // reported rather than swallowed.
+  const automationRs = readFileSync(resolve(root, "src-tauri/src/automation/mod.rs"), "utf-8");
+  const driverRs = readFileSync(resolve(root, "src-tauri/src/automation/driver.rs"), "utf-8");
+  assert(
+    /apps::resolve\(app_name\)\.is_none\(\)/.test(automationRs),
+    "The generic open branch refuses anything off the allowlist"
+  );
+  // Strip the comment lines first: the doc comment that explains the old
+  // behaviour mentions the discarded call by name.
+  const automationCode = automationRs
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("//"))
+    .join("\n");
+  assert(
+    !/let _ = manager\.launch_app/.test(automationCode),
+    "A launch failure must not be discarded — the answer has to say it failed"
+  );
+  assert(
+    /ps_single_quote/.test(driverRs) && /ps_double_quote/.test(driverRs) &&
+      /sendkeys_escape/.test(driverRs),
+    "PowerShell and SendKeys escaping helpers are in use"
+  );
 
   // The two paths that act without the user clicking anything are the
   // ones that matter most, so they are checked separately.

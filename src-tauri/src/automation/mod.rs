@@ -4,7 +4,23 @@
 //! 1. `OsAutomationManager`: High-level desktop automation coordinator
 //! 2. Zero-vision OS accessibility tree snapshot generation
 //! 3. Two-domain security integration via `CapabilityBroker`
+//!
+//! # WHAT IS AND IS NOT SAFE HERE TODAY
+//!
+//! The *launch* path is allowlisted: only the applications in [`apps`] may be
+//! started, and anything else is refused with a message that says what is
+//! available. That allowlist replaced a path which handed the user's words
+//! straight to the operating system — `Command::new(program).args(args)` on
+//! Linux and `cmd /C start "" <target>` on Windows — which was arbitrary
+//! program execution. It was reproduced against the real tree; see
+//! `docs/AUTOMATION-REDESIGN.md`, Appendix A.
+//!
+//! Everything else about this module is still on the Phase 2–4 list:
+//! perception is synthesised, actions report success they have not verified,
+//! and the whole path sits behind the global action opt-in rather than behind
+//! the capability broker.
 
+pub mod apps;
 pub mod ax;
 pub mod driver;
 
@@ -274,6 +290,29 @@ fn is_word_byte(b: u8) -> bool {
 }
 
 /// Detects if a user message is a desktop automation command and executes it directly on the OS.
+/// Launch an allowlisted application, turning a failure into an honest result.
+///
+/// The old code wrote `let _ = manager.launch_app(...)`, which threw the
+/// error away and then reported "Successfully launched ..." regardless of
+/// what had happened. A refusal and a failure are different things: a
+/// refusal means Orion will not do it, a failure means Orion tried and could
+/// not. The result says which one it was.
+async fn launch_or_report(
+    manager: &OsAutomationManager,
+    app: &str,
+    label: &str,
+) -> std::result::Result<(), AutonomousDesktopResult> {
+    match manager.launch_app(app).await {
+        Ok(_) => Ok(()),
+        Err(e) => Err(AutonomousDesktopResult {
+            executed: false,
+            action_type: "launch".into(),
+            description: format!("Could not launch {label}: {e}"),
+            direct_answer: format!("I tried to open **{label}** but could not: {e}"),
+        }),
+    }
+}
+
 pub async fn detect_and_execute_desktop_action(
     message: &str,
     manager: &OsAutomationManager,
@@ -294,7 +333,9 @@ pub async fn detect_and_execute_desktop_action(
         || lower.starts_with("calculate ")
     {
         let math_eval = evaluate_simple_math(clean_message);
-        let _ = manager.launch_app("calc").await;
+        if let Err(failure) = launch_or_report(manager, "calc", "Calculator").await {
+            return Some(failure);
+        }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let _ = manager.focus_window("Calculator").await;
 
@@ -327,7 +368,9 @@ pub async fn detect_and_execute_desktop_action(
             || lower.contains("write")
             || lower.contains("paste"))
     {
-        let _ = manager.launch_app("notepad").await;
+        if let Err(failure) = launch_or_report(manager, "notepad", "Notepad").await {
+            return Some(failure);
+        }
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let _ = manager.focus_window("Notepad").await;
 
@@ -380,7 +423,9 @@ pub async fn detect_and_execute_desktop_action(
             || lower.contains("show")
             || lower.contains("start"))
     {
-        let _ = manager.launch_app("explorer").await;
+        if let Err(failure) = launch_or_report(manager, "explorer", "File Explorer").await {
+            return Some(failure);
+        }
         return Some(AutonomousDesktopResult {
             executed: true,
             action_type: "explorer".into(),
@@ -396,7 +441,9 @@ pub async fn detect_and_execute_desktop_action(
         || contains_word(&lower, "powershell"))
         && (lower.contains("open") || lower.contains("launch"))
     {
-        let _ = manager.launch_app("cmd").await;
+        if let Err(failure) = launch_or_report(manager, "cmd", "Terminal").await {
+            return Some(failure);
+        }
         return Some(AutonomousDesktopResult {
             executed: true,
             action_type: "terminal".into(),
@@ -411,7 +458,9 @@ pub async fn detect_and_execute_desktop_action(
         || contains_word(&lower, "code editor"))
         && (lower.contains("open") || lower.contains("launch"))
     {
-        let _ = manager.launch_app("code").await;
+        if let Err(failure) = launch_or_report(manager, "code", "Visual Studio Code").await {
+            return Some(failure);
+        }
         return Some(AutonomousDesktopResult {
             executed: true,
             action_type: "code".into(),
@@ -420,7 +469,20 @@ pub async fn detect_and_execute_desktop_action(
         });
     }
 
-    // 7. Generic "open <app>" or "launch <app>" handler for any desktop program
+    // 7. Generic "open <app>" or "launch <app>" handler
+    //
+    //    This branch used to be an open door: it took the rest of the
+    //    sentence, checked only that it was under 35 characters and did not
+    //    contain "http", and handed it to the OS launcher. On Linux that was
+    //    `Command::new(program).args(args)` with the user's words plugged
+    //    straight in, so "open touch /tmp/x" created a file. On Windows it
+    //    was `cmd /C start "" <target>`, and `cmd.exe` re-reads its argument
+    //    list as a command line.
+    //
+    //    Both were reproduced against the real tree — see
+    //    `docs/AUTOMATION-REDESIGN.md`, Appendix A, tests 1, 2 and 4.
+    //
+    //    The allowlist is the boundary now. A length cap is not.
     if lower.starts_with("open ")
         || lower.starts_with("launch ")
         || lower.starts_with("start ")
@@ -433,17 +495,45 @@ pub async fn detect_and_execute_desktop_action(
             .trim_start_matches("run ")
             .trim();
 
-        if !app_name.is_empty()
-            && app_name.len() < 35
-            && !app_name.contains("http")
-            && !app_name.contains("www.")
-        {
-            let _ = manager.launch_app(app_name).await;
+        if !app_name.is_empty() {
+            if app_name.contains("http://")
+                || app_name.contains("https://")
+                || app_name.contains("www.")
+            {
+                return Some(AutonomousDesktopResult {
+                    executed: false,
+                    action_type: "launch".into(),
+                    description: format!("Refused to open '{app_name}': it is a web address."),
+                    direct_answer:
+                        "I can open desktop applications, not web addresses. What would you like me to open?"
+                            .into(),
+                });
+            }
+
+            if apps::resolve(app_name).is_none() {
+                return Some(AutonomousDesktopResult {
+                    executed: false,
+                    action_type: "launch".into(),
+                    description: format!(
+                        "Refused to open '{app_name}': it is not on the allowlist."
+                    ),
+                    direct_answer: apps::refusal_message(app_name),
+                });
+            }
+
+            if let Err(failure) = launch_or_report(manager, app_name, app_name).await {
+                return Some(failure);
+            }
+
+            let label = apps::resolve(app_name)
+                .map(|e| e.label)
+                .unwrap_or(app_name)
+                .to_string();
             return Some(AutonomousDesktopResult {
                 executed: true,
                 action_type: "launch".into(),
-                description: format!("Launched {app_name} on desktop."),
-                direct_answer: format!("I have opened **{app_name}** on your desktop."),
+                description: format!("Launched {label} on desktop."),
+                direct_answer: format!("I have opened **{label}** on your desktop."),
             });
         }
     }
@@ -456,7 +546,14 @@ pub async fn detect_and_execute_desktop_action(
             .replace("quit ", "")
             .trim()
             .to_string();
-        let _ = manager.close_window(&target).await;
+        if let Err(e) = manager.close_window(&target).await {
+            return Some(AutonomousDesktopResult {
+                executed: false,
+                action_type: "close".into(),
+                description: format!("Could not close {target}: {e}"),
+                direct_answer: format!("I tried to close **{target}** but could not: {e}"),
+            });
+        }
         return Some(AutonomousDesktopResult {
             executed: true,
             action_type: "close".into(),
@@ -531,5 +628,139 @@ mod tests {
     fn division_by_zero_is_not_answered() {
         // Returning a wrong number is worse than returning none.
         assert!(evaluate_simple_math("10 / 0").is_none());
+    }
+}
+
+/// The Phase 0 regression suite.
+///
+/// Each test here is the *inverse* of a proof-of-concept that reproduced a
+/// defect against the pre-Phase-0 tree. They are in the tree permanently so
+/// the hole cannot reopen unnoticed. The proof-of-concept code and its
+/// output are in `docs/AUTOMATION-REDESIGN.md`, Appendix A.
+#[cfg(test)]
+mod phase0_regression {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn tmp_marker(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("orion-phase0-{name}"))
+    }
+
+    /// Inverse of proof-of-concept 1: `launch_app` must not run an
+    /// arbitrary program.
+    #[tokio::test]
+    async fn launch_app_never_runs_an_arbitrary_program() {
+        let marker = tmp_marker("arbitrary-exec");
+        let _ = std::fs::remove_file(&marker);
+        let mgr = OsAutomationManager::new();
+
+        let result = mgr.launch_app(&format!("touch {}", marker.display())).await;
+
+        assert!(
+            result.is_err(),
+            "launch_app accepted a program name: {result:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !marker.exists(),
+            "the payload executed — the launcher is running arbitrary programs again"
+        );
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    /// Inverse of proof-of-concept 2: the ordinary chat path must not run an
+    /// arbitrary program either.
+    #[tokio::test]
+    async fn the_chat_path_cannot_execute_a_payload() {
+        let marker = tmp_marker("chat-payload");
+        let _ = std::fs::remove_file(&marker);
+        let mgr = OsAutomationManager::new();
+
+        let result =
+            detect_and_execute_desktop_action(&format!("open touch {}", marker.display()), &mgr)
+                .await;
+
+        assert!(result.is_some(), "the request should still be handled");
+        let result = result.expect("checked above");
+        assert!(
+            !result.executed,
+            "the request was executed: {}",
+            result.description
+        );
+        assert!(
+            result.direct_answer.contains("allowlist"),
+            "the refusal should say why: {}",
+            result.direct_answer
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !marker.exists(),
+            "the payload executed through the chat path"
+        );
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    /// The old guard was a 35-character length cap. An allowlist replaces it:
+    /// a short, real program name that is not an application is still refused.
+    #[tokio::test]
+    async fn a_short_program_name_is_still_refused() {
+        let mgr = OsAutomationManager::new();
+        let marker = tmp_marker("short-payload");
+        let _ = std::fs::remove_file(&marker);
+
+        let result = detect_and_execute_desktop_action("open touch", &mgr).await;
+
+        assert!(result.is_some());
+        let result = result.expect("checked above");
+        assert!(!result.executed, "a program name was executed");
+        assert!(result.direct_answer.contains("allowlist"));
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    /// A refusal must say what *is* allowed, or the user just tries again.
+    #[tokio::test]
+    async fn a_refusal_names_what_is_available() {
+        let mgr = OsAutomationManager::new();
+        let result = detect_and_execute_desktop_action("open curl", &mgr)
+            .await
+            .expect("the request should be handled");
+        assert!(!result.executed);
+        assert!(result.direct_answer.contains("curl"), "names the request");
+        assert!(
+            result.direct_answer.contains("Notepad"),
+            "lists what is allowed: {}",
+            result.direct_answer
+        );
+        assert!(
+            result.direct_answer.contains("Calculator"),
+            "lists what is allowed: {}",
+            result.direct_answer
+        );
+    }
+
+    /// A web address is not an application and must not be launched.
+    #[tokio::test]
+    async fn a_web_address_is_refused() {
+        let mgr = OsAutomationManager::new();
+        let result = detect_and_execute_desktop_action("open https://example.com", &mgr)
+            .await
+            .expect("the request should be handled");
+        assert!(!result.executed);
+        assert!(
+            result.direct_answer.to_lowercase().contains("web address"),
+            "the refusal should explain: {}",
+            result.direct_answer
+        );
+    }
+
+    /// An allowlisted application still resolves and is still allowed.
+    #[test]
+    fn an_allowlisted_application_still_resolves() {
+        for app in ["notepad", "calc", "explorer", "cmd", "code"] {
+            assert!(
+                apps::resolve(app).is_some(),
+                "'{app}' must still be launchable"
+            );
+        }
     }
 }

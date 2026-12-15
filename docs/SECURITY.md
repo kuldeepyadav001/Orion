@@ -33,9 +33,9 @@ dangerous.
 > - `broker_confirm_ticket` confirms a ticket and returns a **string**. It does
 >   not dispatch the action, so the exactly-once dispatch contract does not yet
 >   exist.
-> - The browser driver performs outbound HTTP requests, and
->   `browser_snapshot` — which performs one — is **not** covered by the action
->   opt-in.
+> - The browser driver performs outbound HTTP requests. `browser_snapshot` —
+>   which performs one — is now behind the action opt-in, and `browser_status`
+>   no longer makes a request at all.
 >
 > Every claim further down that says a control "is enforced" should be read as
 > "is implemented in `broker/`, and is not yet wired to a production path".
@@ -127,8 +127,10 @@ Implemented today:
   open a window, drive the browser, reach the network, write a file or
   touch their mail. Opting in does not bypass the tiers below: it means
   actions may be *attempted*, not that they are *allowed*.
-  **Known exception:** `desktop_execute_plan` and `browser_snapshot` are not
-  covered by the opt-in today, and are listed in `PROJECT-STATE.md` §11.
+  `desktop_execute_plan`, `browser_snapshot` and `desktop_snapshot` are all
+  covered by it. The CI check is a partition over every registered command:
+  each must be gated or be listed with a reason, so a new command cannot be
+  forgotten.
 - **Isolated browser profile** (`~/.orion/browser_profile`) and a JobObject with
   `KILL_ON_JOB_CLOSE` on Windows, so a browser crash cannot outlive the app.
   **Not yet implemented** — the M8 driver performs an HTTP fetch and converts
@@ -141,18 +143,20 @@ Still open:
 
 - **The broker is not in the production path.** `CapabilityBroker::evaluate` has zero
   production callers; the desktop automation path and the direct `desktop_*` commands
-  reach the operating system behind the global opt-in alone.
+  reach the operating system behind the global opt-in alone. This is Phase 1 of
+  `AUTOMATION-REDESIGN.md`.
 - The broker's tier enforcement is implemented and tested, but the **undo journal does
   not yet restore external side effects** (a file deleted through the broker is recorded,
   not restored).
 - OS-level sandboxing is delegated to the platform (`JobObject` on Windows); a
   Linux `seccomp`/`bubblewrap` equivalent is not implemented.
-- **The desktop launcher can execute arbitrary programs.** The generic
-  "open *X*" branch passes the user's words to the OS launcher unfiltered. On Linux
-  this is `Command::new(program).args(args)`; on Windows it is `cmd /C start "" <target>`.
-  Proven executable — see `AUTOMATION-REDESIGN.md` §5.1, POC-1/POC-2/POC-4.
-- **`desktop_execute_plan` is not covered by the action opt-in**, and
-  `browser_snapshot` performs an outbound HTTP request without one.
+- ~~**The desktop launcher can execute arbitrary programs.**~~ **Closed.** The
+  launcher is an allowlist of ten applications
+  (`src-tauri/src/automation/apps.rs`); anything else is refused with a message
+  naming what is available. No shell is involved on any platform. See
+  `AUTOMATION-REDESIGN.md` §5.1 and Appendix A.
+- ~~**`desktop_execute_plan` is not covered by the action opt-in.**~~ **Closed.**
+  Neither is `browser_snapshot` or `desktop_snapshot`.
 
 **Target state: no action or tool capability ships without the broker in the path.**
 Today that is not yet true, and this document no longer claims it is.

@@ -49,20 +49,18 @@ impl BrowserManager {
     }
 
     /// Retrieve active status of the headless browser.
+    ///
+    /// This reads Orion's own state and nothing else. It used to call
+    /// `current_snapshot()`, which re-navigates — an outbound HTTP request —
+    /// so merely opening the browser panel sent a request even with actions
+    /// turned off.
     pub async fn status(&self) -> BrowserStatus {
         let binary_path = driver::find_system_browser().map(|p| p.to_string_lossy().to_string());
-
-        let snap = self.driver.current_snapshot().await.unwrap_or(AxSnapshot {
-            url: "about:blank".into(),
-            title: "".into(),
-            interactive_refs: Vec::new(),
-            semantic_tree_text: "".into(),
-        });
 
         BrowserStatus {
             is_active: self.driver.is_running(),
             profile_path: self.driver.profile_path().to_string_lossy().to_string(),
-            current_url: snap.url,
+            current_url: self.driver.loaded_url().await,
             browser_binary: binary_path,
         }
     }

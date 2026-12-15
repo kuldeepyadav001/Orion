@@ -35,19 +35,21 @@ export default function DesktopAutomationStudio({ isOpen, onClose, onInjectConte
       const snap = await invoke("desktop_snapshot");
       if (snap) {
         setSnapshot(snap);
+        setStatusMessage(null);
       }
-    } catch {
-      // Fallback preview
-      setSnapshot({
-        active_window: "Untitled - Notepad",
-        active_process: "notepad.exe",
-        visible_windows: [
-          { handle_id: "w-1", title: "Untitled - Notepad", process_name: "notepad.exe", is_active: true },
-          { handle_id: "w-2", title: "Calculator", process_name: "calc.exe", is_active: false },
-          { handle_id: "w-3", title: "File Explorer", process_name: "explorer.exe", is_active: false },
-        ],
-        semantic_tree_text: "[Active: Untitled - Notepad]",
-      });
+    } catch (e) {
+      // Do not show a fabricated desktop.
+      //
+      // The real snapshot is refused when actions are off, and the old
+      // fallback filled the panel with three invented windows that looked
+      // exactly like a real reading. A user who saw "Untitled - Notepad"
+      // there had no way to tell that nothing had been observed.
+      //
+      // Saying why the panel is empty is the honest version. The synthetic
+      // snapshot itself is a Phase 3 item — until perception is real, it
+      // stays out of the UI.
+      setSnapshot(null);
+      setStatusMessage(String(e));
     } finally {
       setLoading(false);
     }

@@ -1440,8 +1440,13 @@ async fn open_document(path: String, state: State<'_, AppState>) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path])
+        // `cmd /C start "" <path>` used to open the target. `cmd.exe`
+        // re-parses its own argument list as a command line, so a path
+        // containing `&` or `|` would run a further command. The shell's
+        // file-protocol handler does the same job without a shell in the
+        // path.
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &path])
             .spawn()
             .map_err(|e| OrionError::Config(format!("failed to open target on Windows: {e}")))?;
     }
@@ -1817,6 +1822,9 @@ async fn browser_navigate(
 
 #[tauri::command]
 async fn browser_snapshot(state: State<'_, AppState>) -> Result<browser::ax::AxSnapshot> {
+    // A browser snapshot reads a page that is not in Orion. It is behind the
+    // same switch as the command that fetched it.
+    require_action_opt_in(&state, "browser_snapshot").await?;
     state.browser.snapshot().await
 }
 
@@ -1862,6 +1870,10 @@ async fn browse_and_summarize(url: String, state: State<'_, AppState>) -> Result
 
 #[tauri::command]
 async fn desktop_snapshot(state: State<'_, AppState>) -> Result<automation::ax::OsSnapshot> {
+    // Reading the window list means reading the titles of every open window.
+    // That is state outside Orion, so it sits behind the same switch as the
+    // actions that change it.
+    require_action_opt_in(&state, "desktop_snapshot").await?;
     let db = state.db.lock().await;
     let _ = db.conn().execute(
         "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
@@ -1998,6 +2010,10 @@ async fn desktop_execute_plan(
     steps: Vec<automation::DesktopActionStep>,
     state: State<'_, AppState>,
 ) -> Result<Vec<String>> {
+    // This command was missing the gate that every one of its siblings has.
+    // It launches, types, clicks, hotkeys and closes — with actions turned
+    // off. See `docs/AUTOMATION-REDESIGN.md` §5.1, finding S-2.
+    require_action_opt_in(&state, "desktop_execute_plan").await?;
     let count = steps.len();
     let db = state.db.lock().await;
     let _ = db.conn().execute(

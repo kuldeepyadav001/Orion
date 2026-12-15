@@ -43,9 +43,23 @@ confirmation popups, an audit log, a "don't trust content from the internet" fir
 It's built, it's tested, and **it's not plugged into anything**. The fix is mostly
 *connecting what's already there*, not writing new safety code.
 
-**Plan:** six phases. Phase 0 (a few days) closes the dangerous holes. Phase 1 plugs in
-the safety system. Phases 2–5 make it competent and make voice trustworthy. Phase 6 ties
-the UI together.
+**Where the work stands (2026-09-21):**
+
+| Phase | What it does | State |
+|---|---|---|
+| 0 | Close the dangerous holes | **done** |
+| 1 | Plug in the safety system | next |
+| 2 | Understand commands (with semantic matching and tool calling) | |
+| 3 | Actually see the screen — Windows and Linux first | |
+| 4 | Honest actions | |
+| 5 | Trustworthy voice | |
+| 6 | One place to see it all | |
+
+**Phase 0, in one line:** Orion may now only launch the ten applications on its
+allowlist, `desktop_execute_plan` and the browser read commands sit behind the actions
+switch, no shell is involved in any OS call, PowerShell and `SendKeys` injection are
+closed, and CI now insists that every one of the 86 commands is either gated or
+explained.
 
 ---
 
@@ -202,16 +216,18 @@ creates none of the isolated profile the security doc promises.
 
 Grouped by which layer needs fixing, so the right person touches the right thing.
 
+**Phase 0 closed six of these.** They are marked below. The rest are Phase 1–6 work.
+
 ### Safety and permissions
 
-| Problem | Plain version | Proof |
-|---|---|---|
-| Arbitrary program execution | "open *anything*" runs it | test 1, 2, 4 |
-| `desktop_execute_plan` unguarded | Actions-off doesn't stop it | code |
+| Problem | Plain version | Proof | Fixed? |
+|---|---|---|---|
+| Arbitrary program execution | "open *anything*" runs it | test 1, 2, 4 | **fixed — allowlist** |
+| `desktop_execute_plan` unguarded | Actions-off doesn't stop it | code | **fixed — gated** |
 | Broker never called | Safety system is dead code | code |
 | Confirmed tickets don't execute | The "yes" button does nothing | code |
-| PowerShell injection | `'` and `$(...)` break out of the command | code |
-| `pkill -f` on Linux | "close X" kills every process whose command line contains X | test 6 |
+| PowerShell injection | `'` and `$(...)` break out of the command | code | **fixed — escaped** |
+| `pkill -f` on Linux | "close X" kills every process whose command line contains X | test 6 | **fixed — exact-title match** |
 | Wrong permission levels | Launching an app is marked "destructive"; it's really "run a program" | code |
 | Missing action types | "focus a window" and "close a window" have no permission level at all | code |
 | Audit log lies | Every action is recorded as "allowed" *before* it runs, even if it fails | code |
@@ -219,8 +235,8 @@ Grouped by which layer needs fixing, so the right person touches the right thing
 
 ### Voice
 
-| Problem | Plain version | Proof |
-|---|---|---|
+| Problem | Plain version | Proof | Fixed? |
+|---|---|---|---|
 | No wake word | Room noise becomes a command | code |
 | No speaker check | Can't tell you from the TV | code |
 | No confidence | A misheard word acts exactly like a typed one | code |
@@ -230,8 +246,8 @@ Grouped by which layer needs fixing, so the right person touches the right thing
 
 ### Understanding commands
 
-| Problem | Plain version | Proof |
-|---|---|---|
+| Problem | Plain version | Proof | Fixed? |
+|---|---|---|---|
 | Keyword matching, not intent | Words, not meaning | code |
 | Questions get hijacked | Your question is never answered | test 3, 8 |
 | Length cap is the only guard | Not an allowlist | test 4 |
@@ -242,8 +258,8 @@ Grouped by which layer needs fixing, so the right person touches the right thing
 
 ### Seeing the screen
 
-| Problem | Plain version | Proof |
-|---|---|---|
+| Problem | Plain version | Proof | Fixed? |
+|---|---|---|---|
 | Fake trees everywhere | Buttons are invented | code |
 | Fake positions | Clicks land on a formula, not a control | code |
 | Guessed active window | Uses list order, not what's in front | code |
@@ -252,19 +268,19 @@ Grouped by which layer needs fixing, so the right person touches the right thing
 
 ### Doing things
 
-| Problem | Plain version | Proof |
-|---|---|---|
+| Problem | Plain version | Proof | Fixed? |
+|---|---|---|---|
 | "Success" means "we tried" | Reports done whether or not it worked | code |
 | Fixed sleeps | Waits 300 ms, hopes the app is ready | code |
-| Mac/Linux actions no-op silently | Reports success, does nothing | code |
-| `xdotool` undeclared | Not installed, not documented, not depended on | code |
+| Mac/Linux actions no-op silently | Reports success, does nothing | code | **partly fixed — now reports failure; still do not work (Phase 3/4)** |
+| `xdotool` undeclared | Not installed, not documented, not depended on | code | **partly fixed — now detected and reported; still not a dependency (Phase 3)** |
 | `SendKeys` escaping incomplete | `1+1` becomes `11` | code |
 | Typing has no target | Types into whatever happens to be focused | code |
 
 ### Platforms
 
-| Problem | Plain version | Proof |
-|---|---|---|
+| Problem | Plain version | Proof | Fixed? |
+|---|---|---|---|
 | Support claims are fiction | Only Windows can open apps; nobody can really see | above |
 | No platform layer | `cfg(target_os)` blocks inside one function | code |
 | macOS is a copy of Linux | macOS runs Linux-only tools | code |
@@ -272,8 +288,8 @@ Grouped by which layer needs fixing, so the right person touches the right thing
 
 ### Product
 
-| Problem | Plain version | Proof |
-|---|---|---|
+| Problem | Plain version | Proof | Fixed? |
+|---|---|---|---|
 | Two disconnected surfaces | Manual panel and voice share nothing | code |
 | No confirmation UI | The system can build a prompt; nothing displays it | code |
 | Nothing says what happened | Voice actions are invisible | code |
@@ -281,12 +297,12 @@ Grouped by which layer needs fixing, so the right person touches the right thing
 
 ### Testing
 
-| Problem | Plain version | Proof |
-|---|---|---|
+| Problem | Plain version | Proof | Fixed? |
+|---|---|---|---|
 | Green CI, live bugs | 640 Rust tests + 147 JS tests passed while all 8 bugs were live | — |
 | Nothing tests real behaviour | Only pure functions are tested; the driver has zero tests | code |
 | Can't test a desktop in CI | No display, no way to check effects | — |
-| Gate list is hand-written | That's how Bug 3 slipped through | code |
+| Gate list is hand-written | That's how Bug 3 slipped through | code | **fixed — now a partition over all 86 commands** |
 
 ---
 
@@ -373,18 +389,59 @@ you ask it to act — not after, by silently clicking nothing.
 
 Each phase stands on its own and has its own done-condition.
 
-### Phase 0 — Close the holes *(a few days, no new architecture)*
+### Phase 0 — Close the holes *(✅ done 2026-09-21)*
+
+**What it was**
 
 - Lock `desktop_execute_plan` behind the actions switch.
-- Lock `browser_snapshot`, or make it reuse what it already fetched.
+- Lock `browser_snapshot`, and stop `browser_status` making a network request.
 - Replace the "any app" launcher with a real allowlist. Anything not on the list is
   **refused with a reason**.
 - Stop `cmd /C` and `pkill -f`.
 - Fix the six false claims in the security and state docs.
 - Generate the list of gated commands instead of hand-writing it.
 
-**Done when:** the PoC tests 1, 2, 4 pass (they fail today); no command reaches the OS
-with your words in it; the docs match reality.
+**What changed**
+
+| Change | Where |
+|---|---|
+| New **allowlist** of 10 applications, with aliases, a refusal message that names what *is* available, and a `PATH` lookup that does not shell out to `which` | `src-tauri/src/automation/apps.rs` (new) |
+| `launch_app` now resolves through the allowlist and refuses everything else. **No shell on any platform** — Windows spawns the executable directly, Linux resolves on `PATH`, macOS uses `open -a` | `automation/driver.rs` |
+| The generic "open *X*" branch refuses anything off the allowlist, and refuses web addresses separately. A refusal says `executed: false` instead of pretending it opened something | `automation/mod.rs` |
+| `cmd /C start "" <target>` → direct spawn. `pkill -f <target>` → `wmctrl -c` / `xdotool` exact-title match, or an honest error when neither is installed | `automation/driver.rs` |
+| PowerShell injection closed: single quotes doubled for single-quoted literals, `$` escaped for double-quoted literals, so `$(...)` is typed instead of executed | `automation/driver.rs` |
+| `SendKeys` metacharacters (`+ ^ % ~ ( ) [ ]`) escaped, so `1+1` types as `1+1` and not `11` | `automation/driver.rs` |
+| Hotkeys validated against a list of known key names, and failures reported instead of discarded | `automation/driver.rs` |
+| `desktop_execute_plan`, `browser_snapshot` and `desktop_snapshot` now sit behind the action opt-in | `src-tauri/src/lib.rs` |
+| `browser_status` no longer re-navigates — it reads Orion's own state, so opening the browser panel no longer sends a request | `browser/driver.rs`, `browser/mod.rs` |
+| Launch and close failures now produce an honest "I tried and could not" instead of a swallowed error and a false success | `automation/mod.rs` |
+| The CI gate check is now a **partition**: every one of the 86 registered commands must either be gated or be listed in `DOES_NOT_ACT` with a reason. A new command that is neither fails the suite | `scripts/test-suite.mjs` |
+| The six false documentation claims were corrected | `SECURITY.md`, `PROJECT-STATE.md`, `ARCHITECTURE.md` |
+
+**Proof it works**
+
+The partition check was verified against the bug it was written for: removing the gate
+from `desktop_execute_plan` makes the suite fail with two named errors, and restoring
+it makes the suite pass. That is the bug that previously passed CI.
+
+**Done when** — all met:
+
+- [x] The PoC tests 1, 2 and 4 now fail against the tree (they are permanent
+      regression tests, inverted).
+- [x] No command path reaches `Command::new` with unsanitised user text.
+- [x] The gated-command list is generated, not hand-written; CI fails if a command is
+      missing from it.
+- [x] Every `SECURITY.md` / `PROJECT-STATE.md` claim is either true or removed.
+
+**Still open from Phase 0** — these need a machine with a display and are Phase 3/4
+work, not Phase 0 omissions:
+
+- The Windows and Linux *actuation* paths are only exercised on Linux here. The
+  escaping rules are unit-tested; the end-to-end behaviour is not yet observed on
+  either platform.
+- The macOS branch is unreachable on this machine and remains unverified. It is
+  deferred under the platform decision, not claimed as working.
+
 
 ### Phase 1 — Plug in the safety system
 
@@ -410,10 +467,15 @@ works" gets answered by the model; `10 + 5 * 2` = 20.
 
 ### Phase 3 — Make Orion actually see
 
-- One interface, three real implementations (Windows UI Automation, Linux AT-SPI, macOS
-  AX).
+- One interface, two real implementations to begin with (Windows UI Automation, Linux
+  AT-SPI). macOS is deferred, and the interface leaves room for it.
 - Real positions, real buttons. If a platform can't do it, say so instead of faking it.
 - Stable references that error out when stale, instead of clicking `[200, 200]`.
+- **The browser becomes a browser.** Today it is an HTTP fetch that scrapes the HTML
+  into a fake tree, and the browser panel falls back to a *synthesised page* when the
+  real one cannot be fetched. Phase 3 replaces that with a real browser process, so
+  "open the browser and search for X" has a browser to open — and the fallback page
+  goes away with it.
 
 **Done when:** a real Notepad window gives a real tree; two different desktops give two
 different snapshots; an unknown button is an error.
@@ -465,16 +527,20 @@ Phase 6  One place to see it all
 
 The 8 proof-of-concept tests become permanent tests that **fail on today's code**.
 
-| # | Test | Asserts |
-|---|---|---|
-| 1 | `arbitrary_program_is_never_executed` | "open touch …" is refused, no file appears |
-| 2 | `chat_path_cannot_execute_a_payload` | A payload in a normal sentence does nothing |
-| 3 | `benign_mentions_are_not_actions` | The 10 ordinary sentences cause zero actions |
-| 4 | `unknown_app_is_refused_with_a_reason` | The allowlist replaces the length cap |
-| 5 | `unknown_element_ref_is_an_error` | No `[200, 200]` fallback |
-| 6 | `close_does_not_pattern_kill` | Closing "x" doesn't kill unrelated processes |
-| 7 | `arithmetic_respects_precedence` | `10 + 5 * 2` → 20 |
-| 8 | `a_question_is_never_hijacked` | "explain how a calculator works" reaches the model |
+| # | Test | Asserts | Phase | State |
+|---|---|---|---|---|
+| 1 | `arbitrary_program_is_never_executed` | "open touch …" is refused, no file appears | 0 | done |
+| 2 | `chat_path_cannot_execute_a_payload` | A payload in a normal sentence does nothing | 0 | done |
+| 3 | `benign_mentions_are_not_actions` | The 10 ordinary sentences cause zero actions | 2 | |
+| 4 | `unknown_app_is_refused_with_a_reason` | The allowlist replaces the length cap | 0 | done |
+| 5 | `unknown_element_ref_is_an_error` | No `[200, 200]` fallback | 3 | |
+| 6 | `close_does_not_pattern_kill` | Closing "x" doesn't kill unrelated processes | 4 | |
+| 7 | `arithmetic_respects_precedence` | `10 + 5 * 2` → 20 | 2 | |
+| 8 | `a_question_is_never_hijacked` | "explain how a calculator works" reaches the model | 2 | |
+
+Tests 1, 2 and 4 now live in `src-tauri/src/automation/mod.rs` as
+`mod phase0_regression`, inverted from the proof-of-concept code in Appendix A. The
+rest are added as their phases land.
 
 **Plus new checks for the new work:**
 
@@ -507,19 +573,44 @@ tests, 147 JS tests, lint, IPC contract, frontend build, dependency audit.
 
 ---
 
-## 9. Decisions I need from you
+## 9. Decisions
 
-Six things are product calls, not engineering calls. I have a recommendation for each,
-but they change what gets built, so they're yours.
+### Confirmed by the product owner — 2026-09-21
 
-| # | Question | My recommendation | If we skip it |
+| # | Decision | Outcome |
+|---|---|---|
+| **1** | **Wake word, or push-to-talk?** | **Push-to-talk first.** A wake word is a separate, later project. |
+| **2** | **Which platforms?** | **Windows and Linux first.** macOS is added only if it turns out to be straightforward; it is not promised. |
+| **3** | **Does a spoken destructive command need confirmation?** | **Yes — always**, from any source. |
+| **4** | **Are multi-step commands allowed?** | **Yes**, but every step is checked and approved separately. |
+| **5** | **Should desktop control have its own on/off switch?** | **Yes** — separate from "allow web search". |
+| **6** | **What's good enough?** | Right action ≥ 95% on a fixed command list, and **zero** wrong actions on ordinary sentences. |
+
+### Additional capabilities added to the plan
+
+| # | Requirement | Where it lands | Notes |
 |---|---|---|---|
-| **1** | **Wake word, or push-to-talk?** | **Push-to-talk first.** It's safe the same day, and a good wake word is its own project. | A voice assistant that acts on room noise is unsafe. **Blocks Phase 5.** |
-| **2** | **Which platforms do we actually support, and how well?** | Windows = full. Linux = supported. macOS = best-effort. Say so in the app and the docs. | We're promising three platforms and delivering one. |
-| **3** | **Does a spoken destructive command need confirmation?** | **Yes — always, from any source.** | Voice becomes the way around the safety system. |
-| **4** | **Are multi-step commands allowed?** | Yes, but every step gets checked separately and each needs its own approval. | Multi-step becomes a way to sneak a dangerous step past a mild approval. |
-| **5** | **Should controlling the desktop have its own on/off switch?** | **Yes** — separate from "allow web search". | Right now one switch covers both "search the web" and "type into my windows". |
-| **6** | **What's good enough?** | Define it: right action ≥ 95% on a fixed command list, and zero wrong actions on ordinary sentences. | "It works sometimes" can't be tested, so you can't trust when it will act. |
+| **A** | **"Open the browser and search for X" should work.** | Phase 2 (intent) + Phase 3 (a real browser) | Today the "browser" is an HTTP scrape that launches nothing, so there is no browser to open and no search box to type into. Both halves have to be built: a genuine browser process, and an intent that maps "open the browser and search for X" onto *launch browser* → *navigate to the search URL*. The search itself should go to a URL, not be typed into a page — no keystrokes, no screen scraping. |
+| **B** | **Semantic matching, not just keywords.** | Phase 2 | The embedding model is already in the tree (`rag/embed.rs`, `bge-small-en-v1.5`). Intent matching should use it, so "let me jot something down" resolves to the notes intent without a keyword rule. Embedding similarity decides *whether* something is a command; the model then fills in the slots. A confidence floor below which nothing happens is part of this. |
+| **C** | **Tool calling for capabilities.** | Phase 1 + Phase 2 | The model should be able to emit a structured tool call for a capability, the same way it will emit an `Intent`. That call goes through the permission check like every other action. This is the shape Phase 1's `ActionKind` machinery is already built for — the model produces a typed value, the broker decides. |
+
+---
+
+## 10. Platform commitment
+
+The platform decision (**Windows and Linux first**) changes what the tree looks like in
+Phase 3. Rather than three half-implementations, the plan is:
+
+| Platform | Phase 3 scope | Backend |
+|---|---|---|
+| **Windows** | Full — real tree, real geometry, real actions | UI Automation (UI Automation clients) |
+| **Linux** | Full — real tree via AT-SPI; synthetic input via `xdotool`, which becomes a **declared, detected** dependency | AT-SPI over `zbus` |
+| **macOS** | **Deferred.** The backend trait exists, so it can be added without touching the rest. Until then Orion reports honestly that it cannot see the screen on macOS. | AX API (later) |
+
+"Deferred" is the honest word, not "supported". The macOS branch of the current driver
+is a copy of the Linux one and calls `xdotool`, which cannot exist on macOS — so it
+never worked and nothing is lost by not pretending otherwise.
+
 
 ---
 

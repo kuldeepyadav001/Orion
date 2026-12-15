@@ -2754,14 +2754,42 @@ complete register, the evidence and the staged plan; what follows is the
 ledger view. Every entry marked **proved** was reproduced by an executable
 proof-of-concept against the unmodified tree.
 
+**Phase 0 of that plan is complete** (`e777060` and the commit that follows it).
+Six findings are closed; the rest are Phase 1–6 work. The closed items are
+marked below with **closed**.
+
+**Closed in Phase 0**
+
+- **Arbitrary program execution through the desktop launcher — closed.** The
+  launcher is now an allowlist of ten applications
+  (`src-tauri/src/automation/apps.rs`). A request for anything else is
+  refused, and the refusal names what *is* available. No shell is involved
+  on any platform.
+- **`desktop_execute_plan` is not gated by the action opt-in — closed.** So is
+  `browser_snapshot` and `desktop_snapshot`.
+- **Shell and script injection — closed.** `cmd /C` and `pkill -f` are gone;
+  PowerShell literals escape quotes and `$`; `SendKeys` metacharacters are
+  escaped so `1+1` types as `1+1`.
+- **Linux close is `pkill -f <user words>` — closed.** It now matches a window
+  title exactly, via `wmctrl` or `xdotool`, and says so when neither is
+  installed.
+- **Silent egress from the browser panel — closed.** `browser_status` reads
+  Orion's own state and makes no request.
+- **The gate list is hand-maintained and has drifted — closed.** The CI check
+  is now a partition over all 86 registered commands: each must either be
+  gated or be listed with a reason. Removing the gate from
+  `desktop_execute_plan` was confirmed to fail the suite.
+
+**Still open**
+
 **Safety and authorization**
 
-- **Arbitrary program execution through the desktop launcher — proved.** The
+- **Arbitrary program execution through the desktop launcher — closed.** The
   generic "open *X*" branch passes the user's words to the OS launcher
   unfiltered: on Linux `Command::new(program).args(args)`, on Windows
   `cmd /C start "" <target>`. A spoken or typed sentence is enough.
   *(POC-1, POC-2, POC-4)*
-- **`desktop_execute_plan` is not gated by the action opt-in.** Every sibling
+- ~~**`desktop_execute_plan` is not gated by the action opt-in.**~~ **Closed.** Every sibling
   `desktop_*` command is; this one was missed. It launches, types, clicks,
   hotkeys and closes windows with actions turned off.
 - **`CapabilityBroker::evaluate` has zero production callers.** The tier
@@ -2777,12 +2805,13 @@ proof-of-concept against the unmodified tree.
 - **Tier assignments do not match what the code does.** `DesktopLaunchApp` is
   T2 but is effectively `ExecuteCommand` (T3) on Linux; `BrowserNavigate` and
   `BrowserSnapshot` are T0/T2 but are outbound network requests (T3).
-- **Shell and script injection.** Windows window targeting interpolates the
+- **Shell and script injection — closed.** Windows window targeting interpolates the
   user's words into a PowerShell single-quoted string (unescaped `'`); typing
   interpolates into a PowerShell double-quoted string (unescaped `$(…)`);
   launching goes through `cmd /C`, which re-parses `&`, `&&` and `|`.
-- **Linux close is `pkill -f <user words>`** — a full-command-line pattern
-  match across every process on the machine. *(POC-6)*
+- ~~**Linux close is `pkill -f <user words>`**~~ **Closed.** It was a
+  full-command-line pattern match across every process on the machine
+  *(POC-6)*; it now matches a window title exactly.
 - **Audit records are unreliable.** The `desktop_*` commands write
   `outcome = 'ALLOWED'` and `domain = 'trusted'` unconditionally, before the
   action runs. A failed action is recorded as allowed.

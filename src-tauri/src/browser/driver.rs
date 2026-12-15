@@ -152,6 +152,21 @@ impl BrowserDriver {
         self.navigate(&url).await
     }
 
+    /// The URL of the page currently loaded, without touching the network.
+    ///
+    /// `status()` used to call `current_snapshot()`, which re-navigates — an
+    /// outbound HTTP request. The browser panel calls `status()` when it
+    /// opens, so simply looking at the browser sent a request even with
+    /// actions turned off.
+    pub async fn loaded_url(&self) -> String {
+        self.current_url.lock().await.clone()
+    }
+
+    /// The title of the page currently loaded, without touching the network.
+    pub async fn loaded_title(&self) -> String {
+        self.current_title.lock().await.clone()
+    }
+
     /// Close active session and clean up.
     pub async fn close(&self) -> Result<()> {
         *self.current_url.lock().await = "about:blank".into();
