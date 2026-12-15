@@ -34,7 +34,21 @@ js_tests() { node scripts/test-suite.mjs; }
 lint() { npm run lint; }
 ipc() { node scripts/check-ipc.mjs; }
 frontend() { npm run build; }
-audit() { (cd src-tauri && cargo audit); }
+# `cargo-audit` is not a project dependency, so it lives outside the tree.
+# The install directory is added to PATH if it is there; if the tool is not
+# installed at all, the gate says so instead of failing with a confusing
+# "no such command".
+audit() {
+  if [ -x /usr/local/orion-build/audit-tools/bin/cargo-audit ]; then
+    PATH="/usr/local/orion-build/audit-tools/bin:$PATH"
+    export PATH
+  fi
+  if ! command -v cargo-audit >/dev/null 2>&1; then
+    echo "cargo-audit is not installed; run: cargo install cargo-audit --locked --root /usr/local/orion-build/audit-tools"
+    return 2
+  fi
+  (cd src-tauri && cargo audit)
+}
 locked() { (cd src-tauri && cargo metadata --locked --format-version 1 >/dev/null); }
 
 step "rustfmt"            fmt

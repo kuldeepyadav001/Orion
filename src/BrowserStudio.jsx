@@ -10,6 +10,7 @@ import {
   IconX,
   IconLock,
 } from "./Icons";
+import ActionConfirmation from "./ActionConfirmation";
 
 // Default realistic sample for fallback or instant inspection
 const PRESET_PAGES = {
@@ -40,6 +41,10 @@ export default function BrowserStudio({ isOpen, onClose, onInjectContextToChat }
   const [taskInput, setTaskInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
+  // A navigation is a network request, so the broker holds it for approval.
+  // Before Phase 1 the browser navigated straight away and the audit row
+  // for it never reached the database.
+  const [pendingConfirmation, setPendingConfirmation] = useState(null);
 
   // Status info
   const [profilePath, setProfilePath] = useState("~/.orion/browser_profile");
@@ -73,28 +78,57 @@ export default function BrowserStudio({ isOpen, onClose, onInjectContextToChat }
     setCurrentUrl(finalUrl);
 
     try {
-      const snap = await invoke("browser_navigate", { url: finalUrl });
+      const result = await invoke("browser_navigate", { url: finalUrl });
+      // The command returns the page together with the broker's verdict.
+      if (result?.confirmation) {
+        // The navigation is waiting for the user. The page is *not* loaded,
+        // so the panel says so instead of showing a stand-in page.
+        setPendingConfirmation({ ...result.confirmation, url: finalUrl });
+        setPageTitle("Waiting for your permission");
+        setPageContent(
+          `Orion wants to open ${finalUrl}. Allow the navigation in the prompt to continue.`,
+        );
+        return;
+      }
+      const snap = result?.snapshot;
       if (snap) {
         setPageTitle(snap.title || "Web Page");
         setPageContent(snap.semantic_tree_text || "Page loaded successfully.");
         setPageHistory((prev) => [...prev.slice(0, historyIndex + 1), finalUrl]);
         setHistoryIndex((prev) => prev + 1);
       }
-    } catch {
-      // Fallback to presets or synthesized readable page
-      const foundPreset = PRESET_PAGES[finalUrl];
-      if (foundPreset) {
-        setPageTitle(foundPreset.title);
-        setPageContent(foundPreset.content);
-      } else {
-        setPageTitle(`Page: ${finalUrl.replace(/^https?:\/\//, "")}`);
-        setPageContent(`Content extracted from ${finalUrl}:\n\nWeb document parsed via Orion Sandboxed Browser Engine.\nDomain quarantined from unauthorized tool execution.\n\nUse 'Analyze with Orion' to extract data or ask questions about this page.`);
-      }
-      setPageHistory((prev) => [...prev.slice(0, historyIndex + 1), finalUrl]);
-      setHistoryIndex((prev) => prev + 1);
+    } catch (e) {
+      // The navigation failed. Say so.
+      setPageTitle(`Could not open ${finalUrl.replace(/^https?:\/\//, "")}`);
+      setPageContent(String(e));
     } finally {
       setLoading(false);
     }
+  };
+
+  /**
+   * Read the page that the confirmed navigation loaded.
+   *
+   * The confirmation runs the navigation in the backend. The page it found
+   * is kept there, so it can be read back without another request.
+   */
+  const loadConfirmedPage = async (url) => {
+    try {
+      const page = await invoke("browser_last_page");
+      if (page) {
+        setPageTitle(page.title || "Web Page");
+        setPageContent(page.semantic_tree_text || "Page loaded successfully.");
+        setPageHistory((prev) => [...prev.slice(0, historyIndex + 1), url]);
+        setHistoryIndex((prev) => prev + 1);
+        return;
+      }
+    } catch {
+      // Fall through to the honest message below.
+    }
+    setPageTitle("Nothing was loaded");
+    setPageContent(
+      "The page was allowed, but there is nothing to show. Try loading it again.",
+    );
   };
 
   const handleBack = () => {
@@ -323,6 +357,31 @@ export default function BrowserStudio({ isOpen, onClose, onInjectContextToChat }
           </div>
         </div>
       </div>
+
+      {/* The broker holds a navigation for the user, because it is an
+          outbound network request. Nothing is fetched until they allow it. */}
+      <ActionConfirmation
+        confirmation={pendingConfirmation}
+        onResolved={async ({ approved }) => {
+          const waitingFor = pendingConfirmation;
+          setPendingConfirmation(null);
+          if (!approved) {
+            setPageTitle("Navigation declined");
+            setPageContent(
+              "You declined the navigation. Nothing was fetched and no page was loaded.",
+            );
+            return;
+          }
+          await loadConfirmedPage(waitingFor?.url || currentUrl);
+        }}
+        onDismiss={() => {
+          setPendingConfirmation(null);
+          setPageTitle("Navigation declined");
+          setPageContent(
+            "The navigation was not approved. Nothing was fetched and no page was loaded.",
+          );
+        }}
+      />
     </div>
   );
 }

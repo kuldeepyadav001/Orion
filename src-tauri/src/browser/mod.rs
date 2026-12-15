@@ -32,6 +32,9 @@ pub struct BrowserStatus {
 pub struct BrowserManager {
     driver: Arc<BrowserDriver>,
     history: Mutex<Vec<String>>,
+    /// The page that was last loaded, kept so it can be read back without
+    /// another network request.
+    last_snapshot: Mutex<Option<AxSnapshot>>,
 }
 
 impl Default for BrowserManager {
@@ -44,6 +47,7 @@ impl BrowserManager {
     pub fn new() -> Self {
         Self {
             driver: Arc::new(BrowserDriver::new()),
+            last_snapshot: Mutex::new(None),
             history: Mutex::new(Vec::new()),
         }
     }
@@ -69,7 +73,22 @@ impl BrowserManager {
     pub async fn navigate(&self, url: &str) -> Result<AxSnapshot> {
         let snapshot = self.driver.navigate(url).await?;
         self.history.lock().await.push(url.to_string());
+        // The page is kept so it can be shown again without another request.
+        //
+        // Before Phase 1 a navigation that had to be confirmed by the user
+        // ran in the background and the panel never learned what it found,
+        // because the only way to read the page was to fetch it again.
+        *self.last_snapshot.lock().await = Some(snapshot.clone());
         Ok(snapshot)
+    }
+
+    /// The page that was last loaded, without touching the network.
+    ///
+    /// This is a cache read, not a fetch: it makes no outbound request, so
+    /// it needs no confirmation. It returns `None` when nothing has been
+    /// loaded yet, which is the honest answer rather than a made-up page.
+    pub async fn last_page(&self) -> Option<AxSnapshot> {
+        self.last_snapshot.lock().await.clone()
     }
 
     /// Retrieve the current Accessibility tree snapshot.

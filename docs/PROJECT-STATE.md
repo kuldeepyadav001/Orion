@@ -2608,11 +2608,10 @@ importing a document, indexing it, searching it, reading mail — stays
 available, because a user who declined actions still expects Orion to be
 useful for the thing they installed it for.
 
-**The list of fifteen is hand-maintained in `scripts/test-suite.mjs` and has
-drifted.** `desktop_execute_plan` (a multi-step desktop workflow: launch,
-type, click, hotkey, close) is not covered by the opt-in at all, and
-`browser_snapshot` performs an outbound HTTP request without one. Both are
-recorded in §11 and are Phase 0 work in `AUTOMATION-REDESIGN.md`.
+**The list is no longer hand-maintained.** Since Phase 0 the suite *generates*
+the gated-command list and fails if a registered command is neither gated nor
+listed in `DOES_NOT_ACT` with a reason. `desktop_execute_plan` and
+`browser_snapshot` are both gated now.
 
 Two paths act *without the user clicking anything*, and both are gated
 explicitly, because they are the ones that would otherwise be invisible:
@@ -2625,19 +2624,22 @@ tickets, the path containment and the permanently-blocked tier all still
 apply afterwards. Opting in means actions may be *attempted*; it does not
 mean they are *allowed*.
 
-> ### ⚠️ Correction — this paragraph described the target, not the current tree
+> ### ⚠️ Correction — this paragraph described the target, not the tree at `45b6ce8`
 >
-> As of `45b6ce8` the broker is **not** in the path of any action Orion takes.
-> `CapabilityBroker::evaluate` has zero production callers, and
-> `broker_confirm_ticket` confirms a ticket and returns a string without
-> dispatching the action. The desktop automation path is gated by the opt-in
-> alone, and two commands (`desktop_execute_plan`, `browser_snapshot`) are not
+> At `45b6ce8` the broker was **not** in the path of any action Orion took.
+> `CapabilityBroker::evaluate` had zero production callers, and
+> `broker_confirm_ticket` confirmed a ticket and returned a string without
+> dispatching the action. The desktop automation path was gated by the opt-in
+> alone, and two commands (`desktop_execute_plan`, `browser_snapshot`) were not
 > gated by it at all.
 >
-> The opt-in is real, it is off by default, and it does stop the desktop path.
-> What it does not yet do is sit *behind* a tier system. The assessment, the
-> executable proof-of-concept for each finding, and the staged plan to close
-> the gap are in [`AUTOMATION-REDESIGN.md`](AUTOMATION-REDESIGN.md).
+> **This is no longer true.** Phase 1 put the broker in the path of every
+> capability: all eight desktop commands, the browser commands, `web_search`,
+> `browse_and_summarize` and the spoken desktop path all evaluate through
+> `CapabilityBroker::evaluate`, and only `executor.rs` may act on the result.
+> A capability above T1 is held for the user's confirmation and is claimed
+> exactly once. See [`AUTOMATION-REDESIGN.md`](AUTOMATION-REDESIGN.md) §
+> Phase 1.
 
 ---
 
@@ -2792,19 +2794,23 @@ marked below with **closed**.
 - ~~**`desktop_execute_plan` is not gated by the action opt-in.**~~ **Closed.** Every sibling
   `desktop_*` command is; this one was missed. It launches, types, clicks,
   hotkeys and closes windows with actions turned off.
-- **`CapabilityBroker::evaluate` has zero production callers.** The tier
-  system, the domain firewall, the path containment and the confirmation
-  tickets are all implemented and tested, and none of them are in the path of
-  any action Orion takes.
-- **Confirmed tickets do not dispatch.** `broker_confirm_ticket` returns
-  `action.target_summary()` — a string. There is no exactly-once dispatch
-  contract, and no `Pending → Claimed → Executed` ticket lifecycle.
-- **`ActionKind` cannot represent two desktop capabilities.**
-  `DesktopFocusWindow` and `DesktopCloseWindow` do not exist, so they cannot
-  be tiered at all; there is no variant for a multi-step plan either.
-- **Tier assignments do not match what the code does.** `DesktopLaunchApp` is
-  T2 but is effectively `ExecuteCommand` (T3) on Linux; `BrowserNavigate` and
-  `BrowserSnapshot` are T0/T2 but are outbound network requests (T3).
+- ~~**`CapabilityBroker::evaluate` has zero production callers.**~~ **Closed
+  in Phase 1.** Every capability — the eight desktop commands, the browser
+  commands, `web_search`, `browse_and_summarize` and the spoken desktop path
+  — evaluates through the broker, and only `executor.rs` may act on the
+  result.
+- ~~**Confirmed tickets do not dispatch.**~~ **Closed in Phase 1.**
+  `broker_confirm_ticket` claims the ticket and *runs* the action. The ticket
+  has a `Pending → Claimed → Executed` lifecycle, and the transition to
+  `Claimed` happens under the ticket lock, so a ticket can be claimed once.
+- ~~**`ActionKind` cannot represent two desktop capabilities.**~~ **Closed in
+  Phase 1.** `DesktopFocusWindow`, `DesktopCloseWindow`, `DesktopWait` and
+  `DesktopPlan` all exist now, so every desktop capability can be tiered.
+- ~~**Tier assignments do not match what the code does.**~~ **Closed in Phase 1.**
+  `DesktopLaunchApp` and `DesktopFocusWindow` are T1 (reversible),
+  `DesktopCloseWindow` is T2, and `BrowserNavigate` and `BrowserSnapshot` are
+  T3 because they make outbound network requests. A plan is priced as its
+  worst step.
 - **Shell and script injection — closed.** Windows window targeting interpolates the
   user's words into a PowerShell single-quoted string (unescaped `'`); typing
   interpolates into a PowerShell double-quoted string (unescaped `$(…)`);
@@ -2812,11 +2818,15 @@ marked below with **closed**.
 - ~~**Linux close is `pkill -f <user words>`**~~ **Closed.** It was a
   full-command-line pattern match across every process on the machine
   *(POC-6)*; it now matches a window title exactly.
-- **Audit records are unreliable.** The `desktop_*` commands write
-  `outcome = 'ALLOWED'` and `domain = 'trusted'` unconditionally, before the
-  action runs. A failed action is recorded as allowed.
-- **The domain firewall is not consulted.** The detector runs on the raw user
-  string; `Directive` and `DomainSource` exist but never gate anything.
+- ~~**Audit records are unreliable.**~~ **Closed in Phase 1.** The code wrote
+  to a table named `audit_log` that the schema never created, so every write
+  failed silently and *nothing* was recorded — and the row was written before
+  the action ran, so a failure would have been recorded as a success. There is
+  now one audit table, a decision that cannot be written is not taken, and
+  the outcome is written after the action.
+- ~~**The domain firewall is not consulted.**~~ **Closed in Phase 1.** Every
+  capability is evaluated with a `Directive`, so the domain firewall and the
+  path containment both apply.
 
 **Voice understanding**
 

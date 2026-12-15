@@ -6,6 +6,7 @@ import {
   IconX,
   IconRotateCw,
 } from "./Icons";
+import ActionConfirmation from "./ActionConfirmation";
 
 const QUICK_APPS = [
   { id: "notepad", name: "Notepad", icon: "📝", desc: "Text editor" },
@@ -28,11 +29,21 @@ export default function DesktopAutomationStudio({ isOpen, onClose, onInjectConte
   const [taskInput, setTaskInput] = useState("");
   const [textToType, setTextToType] = useState("");
   const [statusMessage, setStatusMessage] = useState(null);
+  // A capability that the broker held for approval waits here until the
+  // user allows or denies it. Before Phase 1 the desktop commands ran
+  // straight away, whatever the broker thought.
+  const [pendingConfirmation, setPendingConfirmation] = useState(null);
 
   const refreshDesktop = useCallback(async () => {
     setLoading(true);
     try {
-      const snap = await invoke("desktop_snapshot");
+      const result = await invoke("desktop_snapshot");
+      // The command returns the window list together with the broker's
+      // verdict. A held confirmation is surfaced, not dropped.
+      if (result?.confirmation) {
+        setPendingConfirmation(result.confirmation);
+      }
+      const snap = result?.snapshot;
       if (snap) {
         setSnapshot(snap);
         setStatusMessage(null);
@@ -61,73 +72,100 @@ export default function DesktopAutomationStudio({ isOpen, onClose, onInjectConte
     }
   }, [isOpen, refreshDesktop]);
 
-  const handleLaunchApp = async (appId, appName) => {
+  /**
+   * Run a desktop capability and react to the broker's verdict.
+   *
+   * The command returns `{ status: "completed", result }` when the action
+   * ran, or `{ status: "needs_confirmation", ticket_id, tier, prompt }`
+   * when the broker is holding it for the user. Before Phase 1 there was
+   * only a plain string, so a held action looked exactly like a finished
+   * one.
+   */
+  const runCapability = async (invokeArgs, onCompleted) => {
     setLoading(true);
     setStatusMessage(null);
     try {
-      await invoke("desktop_launch_app", { appName: appId });
-      setStatusMessage(`Opened ${appName}`);
-      setTimeout(() => refreshDesktop(), 800);
+      const outcome = await invokeArgs();
+      if (outcome?.status === "needs_confirmation") {
+        setPendingConfirmation(outcome);
+        return { held: true };
+      }
+      if (outcome?.status === "completed") {
+        onCompleted?.(outcome.result ?? "");
+        return { held: false };
+      }
+      // A shape we do not recognise is not something to guess about.
+      setStatusMessage("The action returned an unexpected result.");
+      return { held: false };
     } catch (err) {
-      setStatusMessage(`Could not open ${appName}: ${err}`);
+      setStatusMessage(String(err));
+      return { held: false, error: err };
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleLaunchApp = async (appId, appName) => {
+    const res = await runCapability(
+      () => invoke("desktop_launch_app", { appName: appId }),
+      () => {
+        setStatusMessage(`Opened ${appName}`);
+        setTimeout(() => refreshDesktop(), 800);
+      },
+    );
+    if (res.error) {
+      setStatusMessage(`Could not open ${appName}: ${res.error}`);
     }
   };
 
   const handleTypeText = async () => {
     if (!textToType.trim()) return;
-    setLoading(true);
-    setStatusMessage(null);
-    try {
-      await invoke("desktop_type", { text: textToType });
-      setStatusMessage(`Typed "${textToType.slice(0, 30)}..." into active app`);
-      setTextToType("");
-    } catch (err) {
-      setStatusMessage(`Typing failed: ${err}`);
-    } finally {
-      setLoading(false);
+    const typed = textToType;
+    const res = await runCapability(
+      () => invoke("desktop_type", { text: typed }),
+      () => {
+        setStatusMessage(`Typed "${typed.slice(0, 30)}..." into active app`);
+        setTextToType("");
+      },
+    );
+    if (res.error) {
+      setStatusMessage(`Typing failed: ${res.error}`);
     }
   };
 
   const handleHotkey = async (keys, label) => {
-    setLoading(true);
-    setStatusMessage(null);
-    try {
-      await invoke("desktop_hotkey", { keys });
-      setStatusMessage(`Sent ${label} to active app`);
-    } catch (err) {
-      setStatusMessage(`Hotkey failed: ${err}`);
-    } finally {
-      setLoading(false);
+    const res = await runCapability(
+      () => invoke("desktop_hotkey", { keys }),
+      () => setStatusMessage(`Sent ${label} to active app`),
+    );
+    if (res.error) {
+      setStatusMessage(`Hotkey failed: ${res.error}`);
     }
   };
 
   const handleFocusWindow = async (target) => {
-    setLoading(true);
-    setStatusMessage(null);
-    try {
-      await invoke("desktop_focus_window", { target });
-      setStatusMessage(`Brought "${target}" to front`);
-      setTimeout(() => refreshDesktop(), 500);
-    } catch (err) {
-      setStatusMessage(`Could not focus ${target}: ${err}`);
-    } finally {
-      setLoading(false);
+    const res = await runCapability(
+      () => invoke("desktop_focus_window", { target }),
+      () => {
+        setStatusMessage(`Brought "${target}" to front`);
+        setTimeout(() => refreshDesktop(), 500);
+      },
+    );
+    if (res.error) {
+      setStatusMessage(`Could not focus ${target}: ${res.error}`);
     }
   };
 
   const handleCloseWindow = async (target) => {
-    setLoading(true);
-    setStatusMessage(null);
-    try {
-      await invoke("desktop_close_window", { target });
-      setStatusMessage(`Closed "${target}"`);
-      setTimeout(() => refreshDesktop(), 600);
-    } catch (err) {
-      setStatusMessage(`Could not close ${target}: ${err}`);
-    } finally {
-      setLoading(false);
+    const res = await runCapability(
+      () => invoke("desktop_close_window", { target }),
+      () => {
+        setStatusMessage(`Closed "${target}"`);
+        setTimeout(() => refreshDesktop(), 600);
+      },
+    );
+    if (res.error) {
+      setStatusMessage(`Could not close ${target}: ${res.error}`);
     }
   };
 
@@ -511,6 +549,30 @@ export default function DesktopAutomationStudio({ isOpen, onClose, onInjectConte
           </button>
         </div>
       </div>
+
+      {/* The broker's confirmation prompt.
+          It sits on top of the studio because an action that needs approval
+          must be answered before anything else in the panel matters. */}
+      <ActionConfirmation
+        confirmation={pendingConfirmation}
+        onResolved={({ approved, result }) => {
+          setPendingConfirmation(null);
+          setStatusMessage(
+            approved
+              ? result || "The action ran."
+              : "You declined the action. Nothing was changed.",
+          );
+          if (approved) {
+            setTimeout(() => refreshDesktop(), 400);
+          }
+        }}
+        onDismiss={() => {
+          // Closing the prompt without answering leaves the ticket pending.
+          // It expires on its own; nothing is changed on the computer.
+          setPendingConfirmation(null);
+          setStatusMessage("The action was not approved. Nothing was changed.");
+        }}
+      />
     </div>
   );
 }

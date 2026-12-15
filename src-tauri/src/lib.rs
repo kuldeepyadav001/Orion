@@ -17,6 +17,7 @@ pub mod downloader;
 pub mod email;
 pub mod engine;
 pub mod error;
+pub mod executor;
 pub mod hashing;
 pub mod ingest;
 pub mod loading;
@@ -898,40 +899,133 @@ async fn send_message(
         .collect();
 
     // Autonomous Desktop Action Hook (Milestone 9 JARVIS OS Execution):
-    // Directly executes OS actions on the PC (Calculator, Notepad, Explorer, Terminal, Window Focus/Close)
+    // Works out what the user asked for on the desktop (Calculator,
+    // Notepad, Explorer, Terminal, Window Focus/Close).
     //
     // Gated by the global action opt-in: this path acts on the user's
     // desktop without the user clicking anything, so it must not run
     // unless they have said that is allowed.
+    //
+    // It also goes through the capability broker. Before Phase 1 this hook
+    // matched keywords and then executed straight away, so a spoken
+    // "close my window" ran with no tier check and no confirmation. Now the
+    // hook only produces a *plan*; the broker prices the plan, the user
+    // approves it when it is destructive, and the executor runs it.
     let actions_enabled = {
         let db = state.db.lock().await;
         actions::get(&db)?.enabled
     };
     let desktop_allowed = actions_enabled;
-    if let Some(desktop_res) = if desktop_allowed {
-        automation::detect_and_execute_desktop_action(&message, &state.automation).await
+    let desktop_plan = if desktop_allowed {
+        automation::plan_autonomous_desktop_action(&message)
     } else {
         None
-    } {
-        let direct_answer = desktop_res.direct_answer.clone();
+    };
+
+    if let Some(desktop_plan) = desktop_plan {
         let emitter = app.clone();
         let session_id_clone = session_id.clone();
         let db_clone = state.db.clone();
 
-        tauri::async_runtime::spawn(async move {
-            use tauri::Emitter;
-            for chunk in direct_answer.split_inclusive(' ') {
-                let _ = emitter.emit("chat://token", chunk);
-                tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+        // A refusal changes nothing, so it is answered straight away.
+        if !automation::plan_changes_the_computer(&desktop_plan) {
+            let direct_answer = desktop_plan.success_answer.clone();
+            tauri::async_runtime::spawn(async move {
+                use tauri::Emitter;
+                for chunk in direct_answer.split_inclusive(' ') {
+                    let _ = emitter.emit("chat://token", chunk);
+                    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                }
+
+                let db = db_clone.lock().await;
+                let _ = db.add_message(&session_id_clone, "assistant", &direct_answer);
+
+                let _ = emitter.emit("chat://done", ());
+            });
+            return Ok(());
+        }
+
+        let action = broker::ActionKind::DesktopPlan {
+            steps: desktop_plan.steps.clone(),
+        };
+
+        match broker_evaluate(&state, action).await? {
+            broker::EvaluationResult::Allowed { action } => {
+                // The outcome is recorded once, and it says what happened.
+                // A failure must not also be recorded as a success.
+                let direct_answer =
+                    match executor::execute(&state.automation, &state.browser, &action).await {
+                        Ok(_) => {
+                            state
+                                .broker
+                                .record_outcome(&action, true, "Ran the planned desktop action")
+                                .await;
+                            desktop_plan.success_answer.clone()
+                        }
+                        Err(e) => {
+                            state
+                                .broker
+                                .record_outcome(&action, false, &format!("Failed: {e}"))
+                                .await;
+                            format!(
+                                "{}\n\nThe action did not run: {e}",
+                                desktop_plan.failure_answer
+                            )
+                        }
+                    };
+
+                tauri::async_runtime::spawn(async move {
+                    use tauri::Emitter;
+                    for chunk in direct_answer.split_inclusive(' ') {
+                        let _ = emitter.emit("chat://token", chunk);
+                        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                    }
+
+                    let db = db_clone.lock().await;
+                    let _ = db.add_message(&session_id_clone, "assistant", &direct_answer);
+
+                    let _ = emitter.emit("chat://done", ());
+                });
+                return Ok(());
             }
+            broker::EvaluationResult::RequiresConfirmation {
+                ticket_id,
+                tier,
+                prompt,
+            } => {
+                // The plan is destructive, so the user is asked first. The
+                // frontend shows the prompt and calls `broker_confirm_ticket`,
+                // which runs the plan exactly once.
+                use tauri::Emitter;
+                let _ = app.emit(
+                    "chat://confirmation",
+                    serde_json::json!({
+                        "ticket_id": ticket_id,
+                        "tier": tier.as_str(),
+                        "prompt": prompt,
+                        "success_message": desktop_plan.success_answer,
+                        "failure_message": desktop_plan.failure_answer,
+                    }),
+                );
+                return Ok(());
+            }
+            broker::EvaluationResult::Blocked { reason } => {
+                let direct_answer = format!("I could not do that. {reason}");
+                tauri::async_runtime::spawn(async move {
+                    use tauri::Emitter;
+                    for chunk in direct_answer.split_inclusive(' ') {
+                        let _ = emitter.emit("chat://token", chunk);
+                        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                    }
 
-            let db = db_clone.lock().await;
-            let _ = db.add_message(&session_id_clone, "assistant", &direct_answer);
+                    let db = db_clone.lock().await;
+                    let _ = db.add_message(&session_id_clone, "assistant", &direct_answer);
 
-            let _ = emitter.emit("chat://done", ());
-        });
-
-        return Ok(());
+                    let _ = emitter.emit("chat://done", ());
+                });
+                return Ok(());
+            }
+        }
     }
 
     // Autonomous Web Search Hook:
@@ -1742,16 +1836,20 @@ async fn sync_user_inbox(
         imap_port == 993,
     );
 
-    let _ = db.conn().execute(
-        "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
-         VALUES (?1, ?2, 'trusted', 'email_sync', ?3, 'T1', 'ALLOWED', ?4)",
-        rusqlite::params![
-            uuid::Uuid::new_v4().to_string(),
-            chrono::Utc::now().to_rfc3339(),
-            username,
-            format!("Synced {count} messages from {imap_host}"),
-        ],
-    );
+    // The audit write used to target a table named `audit_log` that the
+    // schema never created, and the error was thrown away. Every audit row
+    // now goes to the one table the schema really has, and a write that
+    // fails is reported instead of being swallowed: the sync itself
+    // already happened, so the user is told the *record* is missing.
+    broker::log_audit(
+        db.conn(),
+        broker::Domain::Trusted,
+        "email_sync",
+        &username,
+        broker::CapabilityTier::T1Reversible,
+        broker::AuditDecision::Allowed,
+        &format!("Synced {count} messages from {imap_host}"),
+    )?;
 
     Ok(count)
 }
@@ -1768,16 +1866,15 @@ async fn import_eml_emails(paths: Vec<String>, state: State<'_, AppState>) -> Re
         }
     }
 
-    let _ = db.conn().execute(
-        "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
-         VALUES (?1, ?2, 'trusted', 'email_import_file', ?3, 'T1', 'ALLOWED', ?4)",
-        rusqlite::params![
-            uuid::Uuid::new_v4().to_string(),
-            chrono::Utc::now().to_rfc3339(),
-            format!("{imported} files"),
-            format!("Imported {imported} .eml files into sovereign quarantine"),
-        ],
-    );
+    broker::log_audit(
+        db.conn(),
+        broker::Domain::Trusted,
+        "email_import_file",
+        &format!("{imported} files"),
+        broker::CapabilityTier::T1Reversible,
+        broker::AuditDecision::Allowed,
+        &format!("Imported {imported} .eml files into sovereign quarantine"),
+    )?;
 
     Ok(imported)
 }
@@ -1799,48 +1896,154 @@ async fn browser_status(state: State<'_, AppState>) -> Result<browser::BrowserSt
     Ok(state.browser.status().await)
 }
 
+/// A browser action and the broker's verdict.
+///
+/// A navigation returns a page, not a line of text, so it needs its own
+/// shape: the page when the broker allowed it, the confirmation ticket when
+/// it did not.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserNavigateOutcome {
+    /// The page, when the navigation ran.
+    snapshot: Option<browser::ax::AxSnapshot>,
+    /// The confirmation ticket, when the broker wants one.
+    confirmation: Option<broker::ActionOutcome>,
+}
+
 #[tauri::command]
 async fn browser_navigate(
     url: String,
     state: State<'_, AppState>,
-) -> Result<browser::ax::AxSnapshot> {
+) -> Result<BrowserNavigateOutcome> {
     require_action_opt_in(&state, "browser_navigate").await?;
-    let db = state.db.lock().await;
-    let _ = db.conn().execute(
-        "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
-         VALUES (?1, ?2, 'trusted', 'browser_navigate', ?3, 'T2', 'ALLOWED', ?4)",
-        rusqlite::params![
-            uuid::Uuid::new_v4().to_string(),
-            chrono::Utc::now().to_rfc3339(),
-            url,
-            "Navigated sandboxed browser (isolated profile) to target URL",
-        ],
-    );
-    drop(db);
-    state.browser.navigate(&url).await
+
+    // Navigation makes an outbound network request, so it is T3 and it
+    // needs the user's confirmation. Before Phase 1 it was logged as T2
+    // and ran straight away.
+    let action = broker::ActionKind::BrowserNavigate { url: url.clone() };
+    match broker_evaluate(&state, action).await? {
+        broker::EvaluationResult::Allowed { action } => {
+            let snapshot = match state.browser.navigate(&url).await {
+                Ok(snapshot) => snapshot,
+                Err(e) => {
+                    state
+                        .broker
+                        .record_outcome(&action, false, &format!("Failed: {e}"))
+                        .await;
+                    return Err(e);
+                }
+            };
+            state
+                .broker
+                .record_outcome(
+                    &action,
+                    true,
+                    "Navigated sandboxed browser to the target URL",
+                )
+                .await;
+            Ok(BrowserNavigateOutcome {
+                snapshot: Some(snapshot),
+                confirmation: None,
+            })
+        }
+        broker::EvaluationResult::RequiresConfirmation {
+            ticket_id,
+            tier,
+            prompt,
+        } => Ok(BrowserNavigateOutcome {
+            snapshot: None,
+            confirmation: Some(broker::ActionOutcome::NeedsConfirmation {
+                ticket_id,
+                tier: tier.as_str().to_string(),
+                prompt,
+            }),
+        }),
+        broker::EvaluationResult::Blocked { reason } => Err(OrionError::Security(reason)),
+    }
 }
 
+/// Re-read the current browser page.
+///
+/// Reading a page re-fetches it, so it makes an outbound network request and
+/// the broker prices it as T3. It returns the same shape as
+/// `browser_navigate`: the page when it ran, the ticket when the broker is
+/// holding it.
 #[tauri::command]
-async fn browser_snapshot(state: State<'_, AppState>) -> Result<browser::ax::AxSnapshot> {
+async fn browser_snapshot(state: State<'_, AppState>) -> Result<BrowserNavigateOutcome> {
     // A browser snapshot reads a page that is not in Orion. It is behind the
     // same switch as the command that fetched it.
     require_action_opt_in(&state, "browser_snapshot").await?;
-    state.browser.snapshot().await
+
+    let action = broker::ActionKind::BrowserSnapshot;
+    match broker_evaluate(&state, action).await? {
+        broker::EvaluationResult::Allowed { action } => {
+            let snapshot = match state.browser.snapshot().await {
+                Ok(snapshot) => snapshot,
+                Err(e) => {
+                    state
+                        .broker
+                        .record_outcome(&action, false, &format!("Failed: {e}"))
+                        .await;
+                    return Err(e);
+                }
+            };
+            state
+                .broker
+                .record_outcome(&action, true, "Read the current browser page")
+                .await;
+            Ok(BrowserNavigateOutcome {
+                snapshot: Some(snapshot),
+                confirmation: None,
+            })
+        }
+        broker::EvaluationResult::RequiresConfirmation {
+            ticket_id,
+            tier,
+            prompt,
+        } => Ok(BrowserNavigateOutcome {
+            snapshot: None,
+            confirmation: Some(broker::ActionOutcome::NeedsConfirmation {
+                ticket_id,
+                tier: tier.as_str().to_string(),
+                prompt,
+            }),
+        }),
+        broker::EvaluationResult::Blocked { reason } => Err(OrionError::Security(reason)),
+    }
+}
+
+/// The page that was last loaded, read from the cache.
+///
+/// This makes no network request, so it needs no confirmation. It returns
+/// `null` when nothing has been loaded yet.
+#[tauri::command]
+async fn browser_last_page(state: State<'_, AppState>) -> Result<Option<browser::ax::AxSnapshot>> {
+    Ok(state.browser.last_page().await)
 }
 
 #[tauri::command]
 async fn browser_close(state: State<'_, AppState>) -> Result<()> {
-    let db = state.db.lock().await;
-    let _ = db.conn().execute(
-        "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
-         VALUES (?1, ?2, 'trusted', 'browser_close', 'session', 'T0', 'ALLOWED', 'Closed sandboxed browser session')",
-        rusqlite::params![
-            uuid::Uuid::new_v4().to_string(),
-            chrono::Utc::now().to_rfc3339(),
-        ],
-    );
-    drop(db);
-    state.browser.close().await
+    // Closing a browser session changes nothing outside Orion, so it is T0
+    // and needs no confirmation.
+    let action = broker::ActionKind::BrowserClose;
+    match broker_evaluate(&state, action).await? {
+        broker::EvaluationResult::Allowed { action } => {
+            let result = state.browser.close().await;
+            let detail = match &result {
+                Ok(_) => "Closed sandboxed browser session".to_string(),
+                Err(e) => format!("Failed: {e}"),
+            };
+            state
+                .broker
+                .record_outcome(&action, result.is_ok(), &detail)
+                .await;
+            result
+        }
+        broker::EvaluationResult::RequiresConfirmation { .. } => Err(OrionError::Security(
+            "closing the browser session was unexpectedly held for confirmation".to_string(),
+        )),
+        broker::EvaluationResult::Blocked { reason } => Err(OrionError::Security(reason)),
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1854,56 +2057,220 @@ async fn web_search(
     state: State<'_, AppState>,
 ) -> Result<Vec<search::SearchResult>> {
     require_action_opt_in(&state, "web_search").await?;
-    search::perform_web_search(&query, limit.unwrap_or(5)).await
+
+    // A web search is an outbound network request, so the broker prices it
+    // as T3 and asks the user first.
+    // The URL is a description of where the request goes, for the audit
+    // trail. The real request is made by `perform_web_search`, which
+    // encodes the query itself.
+    let action = broker::ActionKind::NetworkRequest {
+        url: format!("https://html.duckduckgo.com/html/ (search: {query})"),
+        method: "POST".to_string(),
+    };
+    match broker_evaluate(&state, action).await? {
+        broker::EvaluationResult::Allowed { action } => {
+            let results = match search::perform_web_search(&query, limit.unwrap_or(5)).await {
+                Ok(results) => results,
+                Err(e) => {
+                    state
+                        .broker
+                        .record_outcome(&action, false, &format!("Failed: {e}"))
+                        .await;
+                    return Err(e);
+                }
+            };
+            state
+                .broker
+                .record_outcome(
+                    &action,
+                    true,
+                    &format!("Search returned {} result(s)", results.len()),
+                )
+                .await;
+            Ok(results)
+        }
+        broker::EvaluationResult::RequiresConfirmation {
+            ticket_id,
+            tier,
+            prompt,
+        } => Err(OrionError::Security(format!(
+            "This search needs your permission. Tier {tier}: {prompt} (ticket {ticket_id})"
+        ))),
+        broker::EvaluationResult::Blocked { reason } => Err(OrionError::Security(reason)),
+    }
 }
 
 #[tauri::command]
 async fn browse_and_summarize(url: String, state: State<'_, AppState>) -> Result<String> {
     require_action_opt_in(&state, "browse_and_summarize").await?;
-    let snap = state.browser.navigate(&url).await?;
-    Ok(snap.semantic_tree_text)
+
+    // Fetching a page is an outbound network request. The broker prices it
+    // as T3 and asks the user first.
+    let action = broker::ActionKind::BrowserNavigate { url: url.clone() };
+    match broker_evaluate(&state, action).await? {
+        broker::EvaluationResult::Allowed { action } => {
+            let snap = match state.browser.navigate(&url).await {
+                Ok(snap) => snap,
+                Err(e) => {
+                    state
+                        .broker
+                        .record_outcome(&action, false, &format!("Failed: {e}"))
+                        .await;
+                    return Err(e);
+                }
+            };
+            state
+                .broker
+                .record_outcome(&action, true, "Fetched the page for summarising")
+                .await;
+            Ok(snap.semantic_tree_text)
+        }
+        broker::EvaluationResult::RequiresConfirmation {
+            ticket_id,
+            tier,
+            prompt,
+        } => Err(OrionError::Security(format!(
+            "This page needs your permission. Tier {tier}: {prompt} (ticket {ticket_id})"
+        ))),
+        broker::EvaluationResult::Blocked { reason } => Err(OrionError::Security(reason)),
+    }
 }
 
 /* ------------------------------------------------------------------ */
 /* OS Desktop UI Automation Commands (Milestone 9)                    */
 /* ------------------------------------------------------------------ */
 
+/* Every desktop capability now goes through the Capability Broker, which
+ * is the single place that decides whether an action may run and at which
+ * tier. The commands below therefore do three things and nothing else:
+ *
+ *   1. check the global action switch,
+ *   2. ask the broker to evaluate the capability,
+ *   3. run it — and only then — record what actually happened.
+ *
+ * Before Phase 1 the third step did not exist: each command wrote an
+ * `ALLOWED` audit row *before* the action ran, into a table named
+ * `audit_log` that the schema never created. Every failure was recorded
+ * as a success, and nothing was recorded at all.
+ */
+
+/// Ask the broker whether a capability may run.
+///
+/// The broker is the single authorisation point. A capability that is not
+/// allowed outright comes back as a confirmation ticket; a blocked one
+/// comes back as an error.
+async fn broker_evaluate(
+    state: &AppState,
+    action: broker::ActionKind,
+) -> Result<broker::EvaluationResult> {
+    let directive = broker::Directive::from_user(action.target_summary());
+    state.broker.evaluate(&directive, action).await
+}
+
+/// Run an action the broker has already allowed, and record what happened.
+///
+/// The audit row is written *after* the action, so a failure is recorded as
+/// a failure. Before Phase 1 the row was written before the action, into a
+/// table that did not exist, so every failure looked like a success and
+/// nothing was written at all.
+async fn broker_execute(state: &AppState, action: &broker::ActionKind) -> Result<String> {
+    match executor::execute(&state.automation, &state.browser, action).await {
+        Ok(result) => {
+            state
+                .broker
+                .record_outcome(action, true, &format!("Completed: {result}"))
+                .await;
+            Ok(result)
+        }
+        Err(e) => {
+            state
+                .broker
+                .record_outcome(action, false, &format!("Failed: {e}"))
+                .await;
+            Err(e)
+        }
+    }
+}
+
+/// Evaluate a capability and run it if it is allowed outright.
+///
+/// Returns the outcome the frontend needs: either the result of the action,
+/// or the confirmation ticket the user has to answer.
+async fn broker_run(state: &AppState, action: broker::ActionKind) -> Result<broker::ActionOutcome> {
+    match broker_evaluate(state, action).await? {
+        broker::EvaluationResult::Allowed { action } => {
+            let result = broker_execute(state, &action).await?;
+            Ok(broker::ActionOutcome::Completed { result })
+        }
+        broker::EvaluationResult::RequiresConfirmation {
+            ticket_id,
+            tier,
+            prompt,
+        } => Ok(broker::ActionOutcome::NeedsConfirmation {
+            ticket_id,
+            tier: tier.as_str().to_string(),
+            prompt,
+        }),
+        broker::EvaluationResult::Blocked { reason } => Err(OrionError::Security(reason)),
+    }
+}
+
+/// The desktop snapshot, with the broker's verdict attached.
+///
+/// A snapshot is a read of state outside Orion, so it sits behind the same
+/// switch as the actions that change it.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopSnapshotOutcome {
+    /// The window list, when the snapshot was taken.
+    snapshot: Option<automation::ax::OsSnapshot>,
+    /// The confirmation ticket, when the broker wants one.
+    confirmation: Option<broker::ActionOutcome>,
+}
+
 #[tauri::command]
-async fn desktop_snapshot(state: State<'_, AppState>) -> Result<automation::ax::OsSnapshot> {
+async fn desktop_snapshot(state: State<'_, AppState>) -> Result<DesktopSnapshotOutcome> {
     // Reading the window list means reading the titles of every open window.
     // That is state outside Orion, so it sits behind the same switch as the
     // actions that change it.
     require_action_opt_in(&state, "desktop_snapshot").await?;
-    let db = state.db.lock().await;
-    let _ = db.conn().execute(
-        "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
-         VALUES (?1, ?2, 'trusted', 'desktop_snapshot', 'desktop', 'T0', 'ALLOWED', ?3)",
-        rusqlite::params![
-            uuid::Uuid::new_v4().to_string(),
-            chrono::Utc::now().to_rfc3339(),
-            "Inspected active desktop windows and accessibility controls",
-        ],
-    );
-    drop(db);
-    state.automation.snapshot().await
+    let action = broker::ActionKind::DesktopSnapshot;
+    match broker_evaluate(&state, action).await? {
+        broker::EvaluationResult::Allowed { action } => {
+            let snapshot = state.automation.snapshot().await?;
+            state
+                .broker
+                .record_outcome(&action, true, "Read the desktop window list")
+                .await;
+            Ok(DesktopSnapshotOutcome {
+                snapshot: Some(snapshot),
+                confirmation: None,
+            })
+        }
+        broker::EvaluationResult::RequiresConfirmation {
+            ticket_id,
+            tier,
+            prompt,
+        } => Ok(DesktopSnapshotOutcome {
+            snapshot: None,
+            confirmation: Some(broker::ActionOutcome::NeedsConfirmation {
+                ticket_id,
+                tier: tier.as_str().to_string(),
+                prompt,
+            }),
+        }),
+        broker::EvaluationResult::Blocked { reason } => Err(OrionError::Security(reason)),
+    }
 }
 
 #[tauri::command]
-async fn desktop_launch_app(app_name: String, state: State<'_, AppState>) -> Result<String> {
+async fn desktop_launch_app(
+    app_name: String,
+    state: State<'_, AppState>,
+) -> Result<broker::ActionOutcome> {
     require_action_opt_in(&state, "desktop_launch_app").await?;
-    let db = state.db.lock().await;
-    let _ = db.conn().execute(
-        "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
-         VALUES (?1, ?2, 'trusted', 'desktop_launch_app', ?3, 'T2', 'ALLOWED', ?4)",
-        rusqlite::params![
-            uuid::Uuid::new_v4().to_string(),
-            chrono::Utc::now().to_rfc3339(),
-            app_name,
-            "Launched desktop application",
-        ],
-    );
-    drop(db);
-    state.automation.launch_app(&app_name).await
+    let action = broker::ActionKind::DesktopLaunchApp { app_name };
+    broker_run(&state, action).await
 }
 
 #[tauri::command]
@@ -1913,120 +2280,65 @@ async fn desktop_click(
     y: Option<i32>,
     button: Option<String>,
     state: State<'_, AppState>,
-) -> Result<String> {
+) -> Result<broker::ActionOutcome> {
     require_action_opt_in(&state, "desktop_click").await?;
-    let db = state.db.lock().await;
-    let _ = db.conn().execute(
-        "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
-         VALUES (?1, ?2, 'trusted', 'desktop_click', ?3, 'T2', 'ALLOWED', ?4)",
-        rusqlite::params![
-            uuid::Uuid::new_v4().to_string(),
-            chrono::Utc::now().to_rfc3339(),
-            element_ref,
-            "Simulated desktop mouse click",
-        ],
-    );
-    drop(db);
-    state
-        .automation
-        .click(&element_ref, x, y, button.as_deref())
-        .await
+    let action = broker::ActionKind::DesktopClick {
+        element_ref,
+        x,
+        y,
+        button,
+    };
+    broker_run(&state, action).await
 }
 
 #[tauri::command]
-async fn desktop_type(text: String, state: State<'_, AppState>) -> Result<String> {
+async fn desktop_type(text: String, state: State<'_, AppState>) -> Result<broker::ActionOutcome> {
     require_action_opt_in(&state, "desktop_type").await?;
-    let db = state.db.lock().await;
-    let _ = db.conn().execute(
-        "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
-         VALUES (?1, ?2, 'trusted', 'desktop_type', 'active_window', 'T2', 'ALLOWED', ?3)",
-        rusqlite::params![
-            uuid::Uuid::new_v4().to_string(),
-            chrono::Utc::now().to_rfc3339(),
-            "Simulated keyboard input into active window",
-        ],
-    );
-    drop(db);
-    state.automation.type_text(&text).await
+    let action = broker::ActionKind::DesktopType { text };
+    broker_run(&state, action).await
 }
 
 #[tauri::command]
-async fn desktop_hotkey(keys: Vec<String>, state: State<'_, AppState>) -> Result<String> {
+async fn desktop_hotkey(
+    keys: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<broker::ActionOutcome> {
     require_action_opt_in(&state, "desktop_hotkey").await?;
-    let combo = keys.join("+");
-    let db = state.db.lock().await;
-    let _ = db.conn().execute(
-        "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
-         VALUES (?1, ?2, 'trusted', 'desktop_hotkey', ?3, 'T2', 'ALLOWED', ?4)",
-        rusqlite::params![
-            uuid::Uuid::new_v4().to_string(),
-            chrono::Utc::now().to_rfc3339(),
-            combo,
-            "Dispatched keyboard hotkey to active window",
-        ],
-    );
-    drop(db);
-    state.automation.send_hotkey(&keys).await
+    let action = broker::ActionKind::DesktopHotkey { keys };
+    broker_run(&state, action).await
 }
 
 #[tauri::command]
-async fn desktop_focus_window(target: String, state: State<'_, AppState>) -> Result<String> {
+async fn desktop_focus_window(
+    target: String,
+    state: State<'_, AppState>,
+) -> Result<broker::ActionOutcome> {
     require_action_opt_in(&state, "desktop_focus_window").await?;
-    let db = state.db.lock().await;
-    let _ = db.conn().execute(
-        "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
-         VALUES (?1, ?2, 'trusted', 'desktop_focus_window', ?3, 'T1', 'ALLOWED', ?4)",
-        rusqlite::params![
-            uuid::Uuid::new_v4().to_string(),
-            chrono::Utc::now().to_rfc3339(),
-            target,
-            "Brought target desktop window to foreground",
-        ],
-    );
-    drop(db);
-    state.automation.focus_window(&target).await
+    let action = broker::ActionKind::DesktopFocusWindow { target };
+    broker_run(&state, action).await
 }
 
 #[tauri::command]
-async fn desktop_close_window(target: String, state: State<'_, AppState>) -> Result<String> {
+async fn desktop_close_window(
+    target: String,
+    state: State<'_, AppState>,
+) -> Result<broker::ActionOutcome> {
     require_action_opt_in(&state, "desktop_close_window").await?;
-    let db = state.db.lock().await;
-    let _ = db.conn().execute(
-        "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
-         VALUES (?1, ?2, 'trusted', 'desktop_close_window', ?3, 'T2', 'ALLOWED', ?4)",
-        rusqlite::params![
-            uuid::Uuid::new_v4().to_string(),
-            chrono::Utc::now().to_rfc3339(),
-            target,
-            "Closed desktop window/application",
-        ],
-    );
-    drop(db);
-    state.automation.close_window(&target).await
+    let action = broker::ActionKind::DesktopCloseWindow { target };
+    broker_run(&state, action).await
 }
 
 #[tauri::command]
 async fn desktop_execute_plan(
     steps: Vec<automation::DesktopActionStep>,
     state: State<'_, AppState>,
-) -> Result<Vec<String>> {
+) -> Result<broker::ActionOutcome> {
     // This command was missing the gate that every one of its siblings has.
     // It launches, types, clicks, hotkeys and closes — with actions turned
     // off. See `docs/AUTOMATION-REDESIGN.md` §5.1, finding S-2.
     require_action_opt_in(&state, "desktop_execute_plan").await?;
-    let count = steps.len();
-    let db = state.db.lock().await;
-    let _ = db.conn().execute(
-        "INSERT INTO audit_log (id, timestamp, domain, capability, path_accessed, tier, outcome, reason)
-         VALUES (?1, ?2, 'trusted', 'desktop_execute_plan', 'workflow', 'T2', 'ALLOWED', ?3)",
-        rusqlite::params![
-            uuid::Uuid::new_v4().to_string(),
-            chrono::Utc::now().to_rfc3339(),
-            format!("Executed multi-step desktop workflow with {count} actions"),
-        ],
-    );
-    drop(db);
-    state.automation.execute_action_plan(steps).await
+    let action = broker::ActionKind::DesktopPlan { steps };
+    broker_run(&state, action).await
 }
 
 /// The measured (or simulated) hardware profile.
@@ -2720,10 +3032,39 @@ async fn broker_rollback(journal_id: String, state: State<'_, AppState>) -> Resu
 }
 
 /// Confirm and execute an interactive ticket for high-tier actions (T2/T3).
+///
+/// This is the exactly-once path. `claim_ticket` moves the ticket from
+/// `Pending` to `Claimed` under the ticket lock, so a second confirmation
+/// of the same ticket is refused instead of running the action twice.
+///
+/// Before Phase 1 this command claimed the ticket and returned a
+/// *description* of the action without running it. Confirming anything
+/// therefore did nothing at all.
 #[tauri::command]
-async fn broker_confirm_ticket(ticket_id: String, state: State<'_, AppState>) -> Result<String> {
-    let action = state.broker.confirm_ticket(&ticket_id).await?;
-    Ok(action.target_summary())
+async fn broker_confirm_ticket(
+    ticket_id: String,
+    state: State<'_, AppState>,
+) -> Result<broker::ActionOutcome> {
+    let action = state.broker.claim_ticket(&ticket_id).await?;
+
+    let result = match executor::execute(&state.automation, &state.browser, &action).await {
+        Ok(result) => {
+            state
+                .broker
+                .complete_ticket(&ticket_id, true, &format!("Completed: {result}"))
+                .await;
+            result
+        }
+        Err(e) => {
+            state
+                .broker
+                .complete_ticket(&ticket_id, false, &format!("Failed: {e}"))
+                .await;
+            return Err(e);
+        }
+    };
+
+    Ok(broker::ActionOutcome::Completed { result })
 }
 
 /// Reject a pending confirmation ticket.
@@ -3986,6 +4327,7 @@ pub fn run() {
             browser_navigate,
             browser_snapshot,
             browser_close,
+            browser_last_page,
             web_search,
             browse_and_summarize,
             desktop_snapshot,

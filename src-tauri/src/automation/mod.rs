@@ -23,6 +23,16 @@
 pub mod apps;
 pub mod ax;
 pub mod driver;
+pub mod plan;
+
+/// The step vocabulary of a desktop workflow.
+///
+/// It lives in the broker, because a plan is a *capability* and the broker
+/// is where capabilities are described. It is re-exported here so the
+/// existing path `automation::DesktopActionStep` keeps working and the
+/// frontend contract is unchanged.
+pub use crate::broker::tier::DesktopActionStep;
+pub use plan::{plan_autonomous_desktop_action, plan_changes_the_computer, AutonomousDesktopPlan};
 
 use self::ax::OsSnapshot;
 use self::driver::OsDriver;
@@ -115,78 +125,13 @@ impl OsAutomationManager {
         self.driver.send_hotkey(keys).await
     }
 
-    /// Executes a sequence of desktop automation steps.
-    pub async fn execute_action_plan(&self, steps: Vec<DesktopActionStep>) -> Result<Vec<String>> {
-        let mut results = Vec::new();
-        for step in steps {
-            match step {
-                DesktopActionStep::Launch { app } => {
-                    results.push(self.launch_app(&app).await?);
-                }
-                DesktopActionStep::Focus { target } => {
-                    results.push(self.focus_window(&target).await?);
-                }
-                DesktopActionStep::Type { text } => {
-                    results.push(self.type_text(&text).await?);
-                }
-                DesktopActionStep::Hotkey { keys } => {
-                    results.push(self.send_hotkey(&keys).await?);
-                }
-                DesktopActionStep::Click { element_ref, x, y } => {
-                    results.push(
-                        self.click(element_ref.as_deref().unwrap_or("@d1"), x, y, None)
-                            .await?,
-                    );
-                }
-                DesktopActionStep::Wait { ms } => {
-                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-                    results.push(format!("Waited {ms}ms"));
-                }
-                DesktopActionStep::Close { target } => {
-                    results.push(self.close_window(&target).await?);
-                }
-            }
-        }
-        Ok(results)
-    }
-}
-
-/// A single step in an automated multi-step desktop workflow.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "type")]
-pub enum DesktopActionStep {
-    Launch {
-        app: String,
-    },
-    Focus {
-        target: String,
-    },
-    Type {
-        text: String,
-    },
-    Hotkey {
-        keys: Vec<String>,
-    },
-    Click {
-        element_ref: Option<String>,
-        x: Option<i32>,
-        y: Option<i32>,
-    },
-    Wait {
-        ms: u64,
-    },
-    Close {
-        target: String,
-    },
-}
-
-/// Result of an autonomous desktop action executed directly on the OS.
-#[derive(Debug, Clone)]
-pub struct AutonomousDesktopResult {
-    pub executed: bool,
-    pub action_type: String,
-    pub description: String,
-    pub direct_answer: String,
+    // A plan is executed by `crate::executor`, not here.
+    //
+    // There used to be a second path — `execute_action_plan` on this
+    // manager — which ran the steps directly. Two paths mean the action
+    // that runs can drift away from the action that was authorised, which
+    // is exactly the defect Phase 1 closed. A plan is now a capability, the
+    // broker prices it, and the executor runs it.
 }
 
 /// Evaluates basic arithmetic expressions like "45 * 128" or "100 + 25".
@@ -290,281 +235,6 @@ fn is_word_byte(b: u8) -> bool {
 }
 
 /// Detects if a user message is a desktop automation command and executes it directly on the OS.
-/// Launch an allowlisted application, turning a failure into an honest result.
-///
-/// The old code wrote `let _ = manager.launch_app(...)`, which threw the
-/// error away and then reported "Successfully launched ..." regardless of
-/// what had happened. A refusal and a failure are different things: a
-/// refusal means Orion will not do it, a failure means Orion tried and could
-/// not. The result says which one it was.
-async fn launch_or_report(
-    manager: &OsAutomationManager,
-    app: &str,
-    label: &str,
-) -> std::result::Result<(), AutonomousDesktopResult> {
-    match manager.launch_app(app).await {
-        Ok(_) => Ok(()),
-        Err(e) => Err(AutonomousDesktopResult {
-            executed: false,
-            action_type: "launch".into(),
-            description: format!("Could not launch {label}: {e}"),
-            direct_answer: format!("I tried to open **{label}** but could not: {e}"),
-        }),
-    }
-}
-
-pub async fn detect_and_execute_desktop_action(
-    message: &str,
-    manager: &OsAutomationManager,
-) -> Option<AutonomousDesktopResult> {
-    // 1. Strip any prompt wrapper if injected
-    let clean_message = if let Some(pos) = message.find("User Request:") {
-        message[pos + "User Request:".len()..].trim()
-    } else {
-        message.trim()
-    };
-    let lower = clean_message.to_ascii_lowercase();
-
-    // 2. Calculator & Math
-    //    Whole-word matching: "calcium" and "calculation" are not requests
-    //    for a calculator.
-    if contains_word(&lower, "calculator")
-        || contains_word(&lower, "calc")
-        || lower.starts_with("calculate ")
-    {
-        let math_eval = evaluate_simple_math(clean_message);
-        if let Err(failure) = launch_or_report(manager, "calc", "Calculator").await {
-            return Some(failure);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let _ = manager.focus_window("Calculator").await;
-
-        if let Some((_, formula, res_str)) = math_eval {
-            let send_text = format!("{}=", formula.split('=').next().unwrap_or("").trim());
-            let _ = manager.type_text(&send_text).await;
-            return Some(AutonomousDesktopResult {
-                executed: true,
-                action_type: "calculator".into(),
-                description: format!("Launched Calculator on your desktop and computed {formula}."),
-                direct_answer: format!(
-                    "I have opened **Calculator** on your screen and executed the calculation:\n\n**Calculation:** `{formula}`\n\n**Result:** `{res_str}`"
-                ),
-            });
-        }
-
-        return Some(AutonomousDesktopResult {
-            executed: true,
-            action_type: "calculator".into(),
-            description: "Launched Calculator on your desktop.".into(),
-            direct_answer:
-                "I have opened **Calculator** on your screen ready for your calculations.".into(),
-        });
-    }
-
-    // 3. Notepad & Notes
-    if (contains_word(&lower, "notepad") || contains_word(&lower, "notes"))
-        && (lower.contains("open")
-            || lower.contains("launch")
-            || lower.contains("write")
-            || lower.contains("paste"))
-    {
-        if let Err(failure) = launch_or_report(manager, "notepad", "Notepad").await {
-            return Some(failure);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        let _ = manager.focus_window("Notepad").await;
-
-        let mut text_to_write = "";
-        for marker in ["write down", "write", "paste", "type"] {
-            if let Some(pos) = lower.find(marker) {
-                let rest = clean_message[pos + marker.len()..].trim();
-                if !rest.is_empty() {
-                    text_to_write = rest;
-                    break;
-                }
-            }
-        }
-
-        if !text_to_write.is_empty() {
-            let _ = manager.type_text(text_to_write).await;
-            return Some(AutonomousDesktopResult {
-                executed: true,
-                action_type: "notepad".into(),
-                description: "Opened Notepad on desktop and typed the requested notes.".into(),
-                direct_answer: format!(
-                    "I have opened **Notepad** on your screen and typed your notes:\n\n> {text_to_write}"
-                ),
-            });
-        }
-
-        return Some(AutonomousDesktopResult {
-            executed: true,
-            action_type: "notepad".into(),
-            description: "Opened Notepad on desktop.".into(),
-            direct_answer: "I have opened **Notepad** on your screen ready for your notes.".into(),
-        });
-    }
-
-    // 4. File Explorer / File Manager / Files
-    if (contains_word(&lower, "file manager")
-        || contains_word(&lower, "file explorer")
-        || contains_word(&lower, "explorer")
-        || contains_word(&lower, "files")
-        || contains_word(&lower, "file")
-        || contains_word(&lower, "folder")
-        || contains_word(&lower, "folders")
-        || contains_word(&lower, "documents")
-        || contains_word(&lower, "downloads")
-        || contains_word(&lower, "this pc")
-        || contains_word(&lower, "my computer"))
-        && (lower.contains("open")
-            || lower.contains("launch")
-            || lower.contains("browse")
-            || lower.contains("show")
-            || lower.contains("start"))
-    {
-        if let Err(failure) = launch_or_report(manager, "explorer", "File Explorer").await {
-            return Some(failure);
-        }
-        return Some(AutonomousDesktopResult {
-            executed: true,
-            action_type: "explorer".into(),
-            description: "Opened File Explorer on desktop.".into(),
-            direct_answer: "I have opened **File Explorer** on your desktop.".into(),
-        });
-    }
-
-    // 5. Terminal / CMD
-    if (contains_word(&lower, "terminal")
-        || contains_word(&lower, "cmd")
-        || contains_word(&lower, "command prompt")
-        || contains_word(&lower, "powershell"))
-        && (lower.contains("open") || lower.contains("launch"))
-    {
-        if let Err(failure) = launch_or_report(manager, "cmd", "Terminal").await {
-            return Some(failure);
-        }
-        return Some(AutonomousDesktopResult {
-            executed: true,
-            action_type: "terminal".into(),
-            description: "Opened Command Prompt Terminal on desktop.".into(),
-            direct_answer: "I have opened the **Terminal** command prompt on your screen.".into(),
-        });
-    }
-
-    // 6. VS Code
-    if (contains_word(&lower, "vscode")
-        || contains_word(&lower, "vs code")
-        || contains_word(&lower, "code editor"))
-        && (lower.contains("open") || lower.contains("launch"))
-    {
-        if let Err(failure) = launch_or_report(manager, "code", "Visual Studio Code").await {
-            return Some(failure);
-        }
-        return Some(AutonomousDesktopResult {
-            executed: true,
-            action_type: "code".into(),
-            description: "Opened Visual Studio Code on desktop.".into(),
-            direct_answer: "I have opened **Visual Studio Code** on your desktop.".into(),
-        });
-    }
-
-    // 7. Generic "open <app>" or "launch <app>" handler
-    //
-    //    This branch used to be an open door: it took the rest of the
-    //    sentence, checked only that it was under 35 characters and did not
-    //    contain "http", and handed it to the OS launcher. On Linux that was
-    //    `Command::new(program).args(args)` with the user's words plugged
-    //    straight in, so "open touch /tmp/x" created a file. On Windows it
-    //    was `cmd /C start "" <target>`, and `cmd.exe` re-reads its argument
-    //    list as a command line.
-    //
-    //    Both were reproduced against the real tree — see
-    //    `docs/AUTOMATION-REDESIGN.md`, Appendix A, tests 1, 2 and 4.
-    //
-    //    The allowlist is the boundary now. A length cap is not.
-    if lower.starts_with("open ")
-        || lower.starts_with("launch ")
-        || lower.starts_with("start ")
-        || lower.starts_with("run ")
-    {
-        let app_name = lower
-            .trim_start_matches("open ")
-            .trim_start_matches("launch ")
-            .trim_start_matches("start ")
-            .trim_start_matches("run ")
-            .trim();
-
-        if !app_name.is_empty() {
-            if app_name.contains("http://")
-                || app_name.contains("https://")
-                || app_name.contains("www.")
-            {
-                return Some(AutonomousDesktopResult {
-                    executed: false,
-                    action_type: "launch".into(),
-                    description: format!("Refused to open '{app_name}': it is a web address."),
-                    direct_answer:
-                        "I can open desktop applications, not web addresses. What would you like me to open?"
-                            .into(),
-                });
-            }
-
-            if apps::resolve(app_name).is_none() {
-                return Some(AutonomousDesktopResult {
-                    executed: false,
-                    action_type: "launch".into(),
-                    description: format!(
-                        "Refused to open '{app_name}': it is not on the allowlist."
-                    ),
-                    direct_answer: apps::refusal_message(app_name),
-                });
-            }
-
-            if let Err(failure) = launch_or_report(manager, app_name, app_name).await {
-                return Some(failure);
-            }
-
-            let label = apps::resolve(app_name)
-                .map(|e| e.label)
-                .unwrap_or(app_name)
-                .to_string();
-            return Some(AutonomousDesktopResult {
-                executed: true,
-                action_type: "launch".into(),
-                description: format!("Launched {label} on desktop."),
-                direct_answer: format!("I have opened **{label}** on your desktop."),
-            });
-        }
-    }
-
-    // 8. Close window / application
-    if lower.starts_with("close ") || lower.starts_with("exit ") || lower.starts_with("quit ") {
-        let target = lower
-            .replace("close ", "")
-            .replace("exit ", "")
-            .replace("quit ", "")
-            .trim()
-            .to_string();
-        if let Err(e) = manager.close_window(&target).await {
-            return Some(AutonomousDesktopResult {
-                executed: false,
-                action_type: "close".into(),
-                description: format!("Could not close {target}: {e}"),
-                direct_answer: format!("I tried to close **{target}** but could not: {e}"),
-            });
-        }
-        return Some(AutonomousDesktopResult {
-            executed: true,
-            action_type: "close".into(),
-            description: format!("Closed {target} on desktop."),
-            direct_answer: format!("I have closed **{target}** on your desktop."),
-        });
-    }
-
-    None
-}
-
 pub type SharedAutomationManager = Arc<OsAutomationManager>;
 
 #[cfg(test)]
@@ -670,29 +340,29 @@ mod phase0_regression {
 
     /// Inverse of proof-of-concept 2: the ordinary chat path must not run an
     /// arbitrary program either.
-    #[tokio::test]
-    async fn the_chat_path_cannot_execute_a_payload() {
+    ///
+    /// The chat path now only *plans*. The plan is what gets checked, and a
+    /// refused request produces a plan with no steps at all — so there is
+    /// nothing for the broker to authorise and nothing for the executor to
+    /// run.
+    #[test]
+    fn the_chat_path_cannot_execute_a_payload() {
         let marker = tmp_marker("chat-payload");
         let _ = std::fs::remove_file(&marker);
-        let mgr = OsAutomationManager::new();
 
-        let result =
-            detect_and_execute_desktop_action(&format!("open touch {}", marker.display()), &mgr)
-                .await;
+        let plan = plan_autonomous_desktop_action(&format!("open touch {}", marker.display()))
+            .expect("the request should still be handled");
 
-        assert!(result.is_some(), "the request should still be handled");
-        let result = result.expect("checked above");
         assert!(
-            !result.executed,
-            "the request was executed: {}",
-            result.description
+            !plan_changes_the_computer(&plan),
+            "the request was planned for execution: {:?}",
+            plan.steps
         );
         assert!(
-            result.direct_answer.contains("allowlist"),
+            plan.success_answer.contains("allowlist"),
             "the refusal should say why: {}",
-            result.direct_answer
+            plan.success_answer
         );
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(
             !marker.exists(),
             "the payload executed through the chat path"
@@ -702,55 +372,91 @@ mod phase0_regression {
 
     /// The old guard was a 35-character length cap. An allowlist replaces it:
     /// a short, real program name that is not an application is still refused.
-    #[tokio::test]
-    async fn a_short_program_name_is_still_refused() {
-        let mgr = OsAutomationManager::new();
+    #[test]
+    fn a_short_program_name_is_still_refused() {
         let marker = tmp_marker("short-payload");
         let _ = std::fs::remove_file(&marker);
 
-        let result = detect_and_execute_desktop_action("open touch", &mgr).await;
+        let plan =
+            plan_autonomous_desktop_action("open touch").expect("the request should be handled");
 
-        assert!(result.is_some());
-        let result = result.expect("checked above");
-        assert!(!result.executed, "a program name was executed");
-        assert!(result.direct_answer.contains("allowlist"));
+        assert!(
+            !plan_changes_the_computer(&plan),
+            "a program name was planned for execution"
+        );
+        assert!(plan.success_answer.contains("allowlist"));
         let _ = std::fs::remove_file(&marker);
     }
 
     /// A refusal must say what *is* allowed, or the user just tries again.
-    #[tokio::test]
-    async fn a_refusal_names_what_is_available() {
-        let mgr = OsAutomationManager::new();
-        let result = detect_and_execute_desktop_action("open curl", &mgr)
-            .await
-            .expect("the request should be handled");
-        assert!(!result.executed);
-        assert!(result.direct_answer.contains("curl"), "names the request");
+    #[test]
+    fn a_refusal_names_what_is_available() {
+        let plan =
+            plan_autonomous_desktop_action("open curl").expect("the request should be handled");
+        assert!(!plan_changes_the_computer(&plan));
+        assert!(plan.success_answer.contains("curl"), "names the request");
         assert!(
-            result.direct_answer.contains("Notepad"),
+            plan.success_answer.contains("Notepad"),
             "lists what is allowed: {}",
-            result.direct_answer
+            plan.success_answer
         );
         assert!(
-            result.direct_answer.contains("Calculator"),
+            plan.success_answer.contains("Calculator"),
             "lists what is allowed: {}",
-            result.direct_answer
+            plan.success_answer
         );
     }
 
     /// A web address is not an application and must not be launched.
-    #[tokio::test]
-    async fn a_web_address_is_refused() {
-        let mgr = OsAutomationManager::new();
-        let result = detect_and_execute_desktop_action("open https://example.com", &mgr)
-            .await
+    #[test]
+    fn a_web_address_is_refused() {
+        let plan = plan_autonomous_desktop_action("open https://example.com")
             .expect("the request should be handled");
-        assert!(!result.executed);
+        assert!(!plan_changes_the_computer(&plan));
         assert!(
-            result.direct_answer.to_lowercase().contains("web address"),
+            plan.success_answer.to_lowercase().contains("web address"),
             "the refusal should explain: {}",
-            result.direct_answer
+            plan.success_answer
         );
+    }
+
+    /// A spoken request that changes the computer produces a plan, and the
+    /// plan is priced by the broker. "Open Calculator" only launches and
+    /// focuses, so it is reversible; typing the answer into it makes it
+    /// destructive, so it needs the user's permission.
+    #[test]
+    fn a_spoken_desktop_request_becomes_a_priced_plan() {
+        use crate::broker::tier::{ActionKind, CapabilityTier};
+
+        let open_only = plan_autonomous_desktop_action("open calculator")
+            .expect("the request should be handled");
+        assert!(plan_changes_the_computer(&open_only));
+        let action = ActionKind::DesktopPlan {
+            steps: open_only.steps.clone(),
+        };
+        assert_eq!(action.default_tier(), CapabilityTier::T1Reversible);
+
+        let with_typing = plan_autonomous_desktop_action("open calculator and calculate 45 * 128")
+            .expect("the request should be handled");
+        let action = ActionKind::DesktopPlan {
+            steps: with_typing.steps.clone(),
+        };
+        assert_eq!(action.default_tier(), CapabilityTier::T2Destructive);
+    }
+
+    /// Closing a window is destructive, so it must need the user's
+    /// permission before it runs.
+    #[test]
+    fn closing_a_window_is_destructive() {
+        use crate::broker::tier::{ActionKind, CapabilityTier};
+
+        let plan =
+            plan_autonomous_desktop_action("close notepad").expect("the request should be handled");
+        assert!(plan_changes_the_computer(&plan));
+        let action = ActionKind::DesktopPlan {
+            steps: plan.steps.clone(),
+        };
+        assert_eq!(action.default_tier(), CapabilityTier::T2Destructive);
     }
 
     /// An allowlisted application still resolves and is still allowed.

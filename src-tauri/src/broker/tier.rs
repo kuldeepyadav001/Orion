@@ -111,11 +111,124 @@ pub enum ActionKind {
         element_ref: String,
         x: Option<i32>,
         y: Option<i32>,
+        /// Which mouse button to use: `left`, `right` or `middle`.
+        button: Option<String>,
     },
     /// Type text into an OS UI element or active window (M9).
     DesktopType { text: String },
     /// Send an OS keyboard shortcut or hotkey sequence (M9).
     DesktopHotkey { keys: Vec<String> },
+    /// Bring an OS window to the foreground (M9).
+    ///
+    /// This variant did not exist before Phase 1, so the capability could not
+    /// be tiered at all.
+    DesktopFocusWindow { target: String },
+    /// Close an OS window (M9).
+    ///
+    /// This variant did not exist before Phase 1, so the capability could not
+    /// be tiered at all.
+    DesktopCloseWindow { target: String },
+    /// Wait before the next step of a workflow (M9).
+    ///
+    /// A wait has no effect on the machine, so it is the lowest tier. It
+    /// exists in the vocabulary because a plan containing it must still be
+    /// describable.
+    DesktopWait { ms: u64 },
+    /// A multi-step desktop workflow (M9).
+    ///
+    /// A plan is only as safe as its least safe step, so its tier is the
+    /// highest tier among its steps. The confirmation prompt lists every
+    /// step, so a destructive step cannot hide behind a harmless one.
+    DesktopPlan { steps: Vec<DesktopActionStep> },
+}
+
+/// One step of a desktop workflow.
+///
+/// This type lives here rather than in `automation` so that the broker can
+/// describe a plan without depending on the module that executes it. The
+/// serde representation is unchanged from where it used to live, so the
+/// frontend contract is unaffected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum DesktopActionStep {
+    /// Launch an application.
+    Launch { app: String },
+    /// Bring a window to the foreground.
+    Focus { target: String },
+    /// Type text into the focused control.
+    Type { text: String },
+    /// Send a keyboard shortcut.
+    Hotkey { keys: Vec<String> },
+    /// Click an element or a coordinate.
+    Click {
+        element_ref: Option<String>,
+        x: Option<i32>,
+        y: Option<i32>,
+    },
+    /// Wait a fixed number of milliseconds.
+    Wait { ms: u64 },
+    /// Close a window.
+    Close { target: String },
+}
+
+impl DesktopActionStep {
+    /// The capability this step exercises.
+    ///
+    /// A step is tiered on its own, so the plan's tier is the maximum over
+    /// its steps rather than a blanket judgement about the whole workflow.
+    pub fn to_action_kind(&self) -> ActionKind {
+        match self {
+            Self::Launch { app } => ActionKind::DesktopLaunchApp {
+                app_name: app.clone(),
+            },
+            Self::Focus { target } => ActionKind::DesktopFocusWindow {
+                target: target.clone(),
+            },
+            Self::Type { text } => ActionKind::DesktopType { text: text.clone() },
+            Self::Hotkey { keys } => ActionKind::DesktopHotkey { keys: keys.clone() },
+            Self::Click { element_ref, x, y } => ActionKind::DesktopClick {
+                element_ref: element_ref.clone().unwrap_or_default(),
+                x: *x,
+                y: *y,
+                button: None,
+            },
+            Self::Wait { ms } => ActionKind::DesktopWait { ms: *ms },
+            Self::Close { target } => ActionKind::DesktopCloseWindow {
+                target: target.clone(),
+            },
+        }
+    }
+
+    /// A one-line description for a confirmation prompt.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Launch { app } => format!("open {app}"),
+            Self::Focus { target } => format!("bring '{target}' to the front"),
+            Self::Type { text } => format!("type '{}'", summarise(text)),
+            Self::Hotkey { keys } => format!("press {}", keys.join("+")),
+            Self::Click { element_ref, x, y } => {
+                let reference = element_ref
+                    .clone()
+                    .unwrap_or_else(|| "the target".to_string());
+                match (x, y) {
+                    (Some(cx), Some(cy)) => format!("click {reference} at ({cx}, {cy})"),
+                    _ => format!("click {reference}"),
+                }
+            }
+            Self::Wait { ms } => format!("wait {ms}ms"),
+            Self::Close { target } => format!("close '{target}'"),
+        }
+    }
+}
+
+/// Shorten a long value for a prompt.
+fn summarise(value: &str) -> String {
+    const LIMIT: usize = 40;
+    if value.chars().count() <= LIMIT {
+        return value.to_string();
+    }
+    let head: String = value.chars().take(LIMIT).collect();
+    format!("{head}…")
 }
 
 impl ActionKind {
@@ -145,39 +258,74 @@ impl ActionKind {
             Self::BrowserClose => "browser_close".to_string(),
             Self::DesktopSnapshot => "desktop_snapshot".to_string(),
             Self::DesktopLaunchApp { app_name } => format!("launch: {app_name}"),
-            Self::DesktopClick { element_ref, x, y } => {
+            Self::DesktopClick {
+                element_ref,
+                x,
+                y,
+                button,
+            } => {
+                let which = button.as_deref().unwrap_or("left");
                 if let (Some(cx), Some(cy)) = (x, y) {
-                    format!("click: {element_ref} at ({cx}, {cy})")
+                    format!("click {which}: {element_ref} at ({cx}, {cy})")
                 } else {
-                    format!("click: {element_ref}")
+                    format!("click {which}: {element_ref}")
                 }
             }
-            Self::DesktopType { text } => format!("type: '{text}'"),
+            Self::DesktopType { text } => format!("type: '{}'", summarise(text)),
             Self::DesktopHotkey { keys } => format!("hotkey: {}", keys.join("+")),
+            Self::DesktopFocusWindow { target } => format!("focus: {target}"),
+            Self::DesktopCloseWindow { target } => format!("close: {target}"),
+            Self::DesktopWait { ms } => format!("wait: {ms}ms"),
+            Self::DesktopPlan { steps } => {
+                let described: Vec<String> = steps.iter().map(|s| s.describe()).collect();
+                format!("plan: {}", described.join(", "))
+            }
         }
     }
 
     /// Default baseline tier classification.
+    ///
+    /// The desktop tiers were corrected in Phase 1. Before that:
+    ///
+    /// * `DesktopLaunchApp` was T2 ("destructive"). On Linux it was really
+    ///   `ExecuteCommand` — the launcher handed the user's words to
+    ///   `Command::new(program).args(args)`. Now that the launcher is an
+    ///   allowlist, launching an allowlisted application is T1: it is
+    ///   reversible, because you can close it again.
+    /// * `DesktopFocusWindow` and `DesktopCloseWindow` had no variants at
+    ///   all, so they could not be tiered and could not be authorised.
+    /// * `BrowserNavigate` was T2 and `BrowserSnapshot` was T0, but both
+    ///   make an outbound network request, which is what T3 is for.
     pub fn default_tier(&self) -> CapabilityTier {
         match self {
             Self::ReadFile { .. }
             | Self::ListDirectory { .. }
             | Self::LibraryStats
-            | Self::BrowserSnapshot
             | Self::BrowserClose
-            | Self::DesktopSnapshot => CapabilityTier::T0Read,
-            Self::WriteDraft { .. } => CapabilityTier::T1Reversible,
+            | Self::DesktopSnapshot
+            | Self::DesktopWait { .. } => CapabilityTier::T0Read,
+            Self::WriteDraft { .. }
+            | Self::DesktopLaunchApp { .. }
+            | Self::DesktopFocusWindow { .. } => CapabilityTier::T1Reversible,
             Self::OverwriteFile { .. }
             | Self::DeleteFile { .. }
             | Self::RenameFile { .. }
-            | Self::BrowserNavigate { .. }
             | Self::BrowserClick { .. }
             | Self::BrowserType { .. }
-            | Self::DesktopLaunchApp { .. }
             | Self::DesktopClick { .. }
             | Self::DesktopType { .. }
-            | Self::DesktopHotkey { .. } => CapabilityTier::T2Destructive,
-            Self::ExecuteCommand { .. } | Self::NetworkRequest { .. } => CapabilityTier::T3System,
+            | Self::DesktopHotkey { .. }
+            | Self::DesktopCloseWindow { .. } => CapabilityTier::T2Destructive,
+            Self::ExecuteCommand { .. }
+            | Self::NetworkRequest { .. }
+            | Self::BrowserNavigate { .. }
+            | Self::BrowserSnapshot => CapabilityTier::T3System,
+            // A plan is exactly as dangerous as its worst step.
+            Self::DesktopPlan { steps } => steps
+                .iter()
+                .map(|s| s.to_action_kind().default_tier())
+                .max()
+                .unwrap_or(CapabilityTier::T0Read),
             Self::ModifyOrionConfig { .. }
             | Self::AccessCredentials { .. }
             | Self::AccessSystemPath { .. } => CapabilityTier::Blocked,
@@ -217,8 +365,13 @@ impl ActionKind {
             Self::DesktopLaunchApp { app_name } => {
                 format!("Allow launching application '{app_name}' on desktop?")
             }
-            Self::DesktopClick { element_ref, .. } => {
-                format!("Allow mouse click on desktop element '{element_ref}'?")
+            Self::DesktopClick {
+                element_ref,
+                button,
+                ..
+            } => {
+                let which = button.as_deref().unwrap_or("left");
+                format!("Allow {which} mouse click on desktop element '{element_ref}'?")
             }
             Self::DesktopType { .. } => {
                 "Allow entering text into the active desktop window?".to_string()
@@ -227,6 +380,24 @@ impl ActionKind {
                 format!(
                     "Allow sending hotkey [{}] to the active desktop window?",
                     keys.join("+")
+                )
+            }
+            Self::DesktopFocusWindow { target } => {
+                format!("Allow bringing window '{target}' to the foreground?")
+            }
+            Self::DesktopCloseWindow { target } => {
+                format!("Allow closing window '{target}'? Unsaved work may be lost.")
+            }
+            Self::DesktopWait { ms } => {
+                format!("Wait {ms} milliseconds before the next step?")
+            }
+            Self::DesktopPlan { steps } => {
+                // Every step is named. A destructive step inside a workflow
+                // must not be able to hide behind a harmless one.
+                let described: Vec<String> = steps.iter().map(|s| s.describe()).collect();
+                format!(
+                    "Allow this desktop workflow?\n\n- {}",
+                    described.join("\n- ")
                 )
             }
             _ => format!("Authorize action on '{}'?", self.target_summary()),

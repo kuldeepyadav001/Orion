@@ -965,6 +965,8 @@ async function runTests() {
 
     // --- browser -----------------------------------------------------------
     browser_status: "reads Orion's own browser state; makes no request",
+    browser_last_page:
+      "reads the page Orion already fetched from its own cache; makes no request",
     browser_close: "clears Orion's own browser state; makes no request",
   };
 
@@ -983,15 +985,15 @@ async function runTests() {
   for (const cmd of ungated) {
     assert(
       Object.prototype.hasOwnProperty.call(DOES_NOT_ACT, cmd),
-      `The ${cmd} command is neither gated by the action opt-in nor listed in DOES_NOT_ACT. ` +
-        `Every registered command must be accounted for: either it acts, and is gated, or it does not, and says why here.`
+      `Every registered command is accounted for: the ${cmd} command acts, so it is gated, ` +
+        `or it does not act, so it says why here.`
     );
   }
 
   for (const cmd of Object.keys(DOES_NOT_ACT)) {
     assert(
       registered.includes(cmd),
-      `DOES_NOT_ACT lists ${cmd}, which is not a registered command. Remove the stale entry.`
+      `DOES_NOT_ACT is not stale: the ${cmd} command is still registered.`
     );
   }
 
@@ -1055,9 +1057,11 @@ async function runTests() {
   // name can never reach the operating system, and a launch failure is
   // reported rather than swallowed.
   const automationRs = readFileSync(resolve(root, "src-tauri/src/automation/mod.rs"), "utf-8");
+  const planRs = readFileSync(resolve(root, "src-tauri/src/automation/plan.rs"), "utf-8");
   const driverRs = readFileSync(resolve(root, "src-tauri/src/automation/driver.rs"), "utf-8");
   assert(
-    /apps::resolve\(app_name\)\.is_none\(\)/.test(automationRs),
+    /apps::resolve\(app_name\)\.is_none\(\)|apps::resolve\(app_name\)/.test(planRs) &&
+      /let Some\(entry\) = apps::resolve/.test(planRs),
     "The generic open branch refuses anything off the allowlist"
   );
   // Strip the comment lines first: the doc comment that explains the old
@@ -1080,8 +1084,15 @@ async function runTests() {
   // ones that matter most, so they are checked separately.
   assert(
     /let desktop_allowed = actions_enabled;/.test(actionsLib) &&
-      /automation::detect_and_execute_desktop_action/.test(actionsLib),
+      /automation::plan_autonomous_desktop_action/.test(actionsLib),
     "The autonomous desktop hook runs only when actions are enabled"
+  );
+  // The autonomous hook used to reach straight into the operating system.
+  // It must now only plan: the plan is what the broker prices.
+  assert(
+    !/detect_and_execute_desktop_action/.test(actionsLib) &&
+      !/detect_and_execute_desktop_action/.test(automationRs),
+    "The autonomous desktop hook plans instead of executing"
   );
   assert(
     /let search_intent_query = if actions_enabled/.test(actionsLib),
@@ -1191,6 +1202,174 @@ async function runTests() {
   assert(
     !/Wait 400 ms for OS memory release/.test(libPerfRs),
     "The blind 400 ms sleep before a model swap is gone"
+  );
+
+  // ------------------------------------------------------------
+  // SUITE 12: THE CAPABILITY BROKER IS THE ONLY AUTHORISATION POINT
+  // ------------------------------------------------------------
+  console.log("\n▶ SUITE 12: Capability Broker Is The Single Authorisation Point");
+
+  const brokerRs = readFileSync(resolve(root, "src-tauri/src/broker/mod.rs"), "utf-8");
+  const tierRs = readFileSync(resolve(root, "src-tauri/src/broker/tier.rs"), "utf-8");
+  const executorRs = readFileSync(resolve(root, "src-tauri/src/executor.rs"), "utf-8");
+  const autonomousPlanRs = readFileSync(resolve(root, "src-tauri/src/automation/plan.rs"), "utf-8");
+
+  // --- The desktop and browser commands must ask the broker first.
+  assert(
+    /async fn broker_evaluate\(/.test(actionsLib) &&
+      /state\.broker\.evaluate\(&directive, action\)/.test(actionsLib),
+    "There is one place that asks the broker to evaluate a capability"
+  );
+  assert(
+    /async fn broker_run\(/.test(actionsLib) &&
+      /executor::execute\(&state\.automation, &state\.browser/.test(actionsLib),
+    "The desktop and browser commands run through the shared executor"
+  );
+  assert(
+    !/state\.automation\s*\.\s*(launch_app|type_text|send_hotkey|focus_window|close_window|click)\s*\(/.test(
+      actionsLib
+    ),
+    "No command reaches the operating system without the broker"
+  );
+  // Every command that reaches the browser or the desktop must ask the
+  // broker in the same function. The file is split into command bodies and
+  // each one is checked on its own, so a new command cannot slip past.
+  const commandBodies = actionsLib.split("#[tauri::command]").slice(1);
+  const ungatedBodies = commandBodies.filter(
+    (body) =>
+      /state\.browser\s*\.\s*(navigate|snapshot)\s*\(/.test(body) ||
+      /state\.automation\s*\.\s*(launch_app|type_text|send_hotkey|focus_window|close_window|click|snapshot)\s*\(/.test(
+        body,
+      )
+  );
+  const stillUngated = ungatedBodies.filter(
+    (body) => !/broker_evaluate|broker_run|broker_execute/.test(body),
+  );
+  assert(
+    stillUngated.length === 0,
+    `No command reaches the browser or the desktop without the broker. ${stillUngated.length} command(s) do.`
+  );
+
+  // --- The executor is the only place that acts.
+  assert(
+    /pub async fn execute\(/.test(executorRs) &&
+      /apps::resolve\(app_name\)\.is_none\(\)/.test(executorRs),
+    "The executor is the one place an approved capability acts, and it enforces the allowlist"
+  );
+  assert(
+    !/automation::executor/.test(actionsLib),
+    "There is no second executor path"
+  );
+
+  // --- A confirmed action runs exactly once.
+  assert(
+    /pub async fn claim_ticket/.test(brokerRs) &&
+      /has already been confirmed/.test(brokerRs),
+    "A ticket can be claimed only once"
+  );
+  assert(
+    /pub enum TicketState/.test(brokerRs) &&
+      /Pending/.test(brokerRs) &&
+      /Claimed/.test(brokerRs) &&
+      /Executed/.test(brokerRs) &&
+      /Rejected/.test(brokerRs) &&
+      /Expired/.test(brokerRs),
+    "A ticket has a real lifecycle"
+  );
+  assert(
+    /async fn broker_confirm_ticket/.test(actionsLib) &&
+      /state\.broker\.claim_ticket\(&ticket_id\)/.test(actionsLib) &&
+      /executor::execute\(&state\.automation, &state\.browser, &action\)/.test(actionsLib),
+    "Confirming a ticket runs the action, not just describes it"
+  );
+  assert(
+    !/pub async fn confirm_ticket/.test(brokerRs),
+    "The old ticket method that never executed anything is gone"
+  );
+
+  // --- The audit trail is real.
+  const dbRs = readFileSync(resolve(root, "src-tauri/src/db.rs"), "utf-8");
+  assert(
+    !/INSERT INTO audit_log/.test(actionsLib),
+    "Nothing writes to the `audit_log` table that never existed"
+  );
+  assert(
+    /CREATE TABLE broker_audit_log/.test(dbRs),
+    "The schema creates the audit table the code writes to"
+  );
+  assert(
+    /there_is_exactly_one_audit_table/.test(dbRs),
+    "A test pins that there is exactly one audit table"
+  );
+  assert(
+    !/let _ = log_audit\(/.test(brokerRs),
+    "A decision is never recorded into a discarded result"
+  );
+  assert(
+    /record_outcome/.test(brokerRs) && /record_outcome/.test(actionsLib),
+    "The outcome of an action is recorded after the action ran"
+  );
+
+  // --- The tier table is corrected.
+  assert(
+    /Self::DesktopLaunchApp \{ \.\. \}[\s\S]{0,200}?Self::DesktopFocusWindow \{ \.\. \}[\s\S]{0,200}?CapabilityTier::T1Reversible/.test(
+      tierRs
+    ),
+    "Launching and focusing an application are T1, not T2"
+  );
+  assert(
+    /Self::BrowserNavigate \{ \.\. \}[\s\S]{0,200}?CapabilityTier::T3System/.test(tierRs),
+    "A browser navigation is T3, because it makes a network request"
+  );
+  assert(
+    /Self::BrowserSnapshot => CapabilityTier::T3System/.test(tierRs),
+    "A browser snapshot is T3, because it makes a network request"
+  );
+  assert(
+    /A plan is exactly as dangerous as its worst step/.test(tierRs),
+    "A plan is priced as its worst step"
+  );
+  assert(
+    /Self::DesktopCloseWindow \{ \.\. \} => CapabilityTier::T2Destructive/.test(tierRs),
+    "Closing a window is destructive"
+  );
+
+  // --- The autonomous chat path plans instead of acting.
+  assert(
+    /plan_autonomous_desktop_action/.test(actionsLib) &&
+      /broker_evaluate\(&state, action\)/.test(actionsLib),
+    "A spoken desktop request is planned and then priced by the broker"
+  );
+  assert(
+    /plan_changes_the_computer/.test(autonomousPlanRs),
+    "A refusal produces a plan that changes nothing"
+  );
+  assert(
+    /chat:\/\/confirmation/.test(actionsLib) &&
+      /chat:\/\/confirmation/.test(appJsx),
+    "A spoken request that needs permission asks the user in the chat"
+  );
+
+  // --- The frontend shows the prompt.
+  const confirmationJsx = readFileSync(resolve(root, "src/ActionConfirmation.jsx"), "utf-8");
+  assert(
+    /export default function ActionConfirmation/.test(confirmationJsx),
+    "There is a confirmation prompt for actions that need permission"
+  );
+  assert(
+    /broker_confirm_ticket/.test(confirmationJsx) &&
+      /broker_reject_ticket/.test(confirmationJsx),
+    "The prompt can allow or deny the action"
+  );
+  assert(
+    /ActionConfirmation/.test(appJsx) &&
+      /ActionConfirmation/.test(readFileSync(resolve(root, "src/DesktopAutomationStudio.jsx"), "utf-8")) &&
+      /ActionConfirmation/.test(readFileSync(resolve(root, "src/BrowserStudio.jsx"), "utf-8")),
+    "The prompt is wired into the chat, the desktop panel and the browser panel"
+  );
+  assert(
+    /needs_confirmation/.test(readFileSync(resolve(root, "src/DesktopAutomationStudio.jsx"), "utf-8")),
+    "The desktop panel waits for the user instead of pretending the action ran"
   );
 
   // ------------------------------------------------------------

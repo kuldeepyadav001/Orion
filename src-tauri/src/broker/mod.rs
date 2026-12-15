@@ -31,6 +31,39 @@ pub use tier::{ActionKind, CapabilityTier};
 /// Lifespan of an interactive confirmation ticket (seconds).
 const TICKET_TTL_SECS: i64 = 120;
 
+/// Where a confirmation ticket is in its life.
+///
+/// The lifecycle is the exactly-once contract:
+///
+/// ```text
+///   evaluate()      Pending --claim()--> Claimed --complete()--> Executed
+///                      |                    |
+///                      |                    +--fail()----> Claimed
+///                      +--reject()--> Rejected
+///
+///   expiry          Pending --> Expired
+/// ```
+///
+/// `claim()` is the only transition into `Claimed`, and it happens under the
+/// ticket lock. A ticket can therefore be claimed exactly once: a second
+/// attempt finds it in `Claimed` and is refused. Before Phase 1 a confirmed
+/// ticket was removed from the map and its action returned *without being
+/// executed*, so the whole flow was a dead end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketState {
+    /// Created by `evaluate`, waiting for the user.
+    Pending,
+    /// Claimed by a confirmation. The action may now be executed, once.
+    Claimed,
+    /// Executed successfully.
+    Executed,
+    /// The user refused.
+    Rejected,
+    /// It was never confirmed in time.
+    Expired,
+}
+
 /// Pending user confirmation ticket for high-tier (T2/T3) operations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfirmationTicket {
@@ -40,6 +73,8 @@ pub struct ConfirmationTicket {
     pub prompt: String,
     pub created_at: String,
     pub expires_at: String,
+    /// Where the ticket is in its lifecycle.
+    pub state: TicketState,
 }
 
 /// The outcome of evaluating an action request through the broker.
@@ -58,11 +93,42 @@ pub enum EvaluationResult {
     Blocked { reason: String },
 }
 
+/// What happened when a capability was asked for.
+///
+/// This is what the frontend receives. Before Phase 1 the desktop commands
+/// returned a plain string, so "it ran", "it needs your confirmation" and
+/// "it was refused" all looked the same.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ActionOutcome {
+    /// The action ran.
+    Completed {
+        /// What the action reported.
+        result: String,
+    },
+    /// The action is above the automatic-approval threshold and is waiting
+    /// for the user. The ticket is claimed exactly once.
+    NeedsConfirmation {
+        /// The ticket to pass to `broker_confirm_ticket`.
+        ticket_id: String,
+        /// The tier that required the confirmation.
+        tier: String,
+        /// The prompt to show the user.
+        prompt: String,
+    },
+}
+
 /// The centralized Capability Broker coordinating security rules across Orion.
 pub struct CapabilityBroker {
     db: Arc<Mutex<Db>>,
     workspace_root: PathBuf,
-    tickets: Mutex<HashMap<String, (ConfirmationTicket, chrono::DateTime<Utc>)>>,
+    tickets: Mutex<HashMap<String, TicketEntry>>,
+}
+
+/// A ticket plus the moment it stops being claimable.
+struct TicketEntry {
+    ticket: ConfirmationTicket,
+    expires_at: chrono::DateTime<Utc>,
 }
 
 impl CapabilityBroker {
@@ -102,7 +168,7 @@ impl CapabilityBroker {
                 tier
             );
             let db = self.db.lock().await;
-            let _ = log_audit(
+            log_audit(
                 db.conn(),
                 domain,
                 &action.target_summary(),
@@ -110,7 +176,7 @@ impl CapabilityBroker {
                 tier,
                 AuditDecision::Rejected,
                 &reason,
-            );
+            )?;
             return Ok(EvaluationResult::Blocked { reason });
         }
 
@@ -118,7 +184,7 @@ impl CapabilityBroker {
         if tier.is_blocked() {
             let reason = format!("target '{target}' is permanently blocked by security policy");
             let db = self.db.lock().await;
-            let _ = log_audit(
+            log_audit(
                 db.conn(),
                 domain,
                 &action.target_summary(),
@@ -126,7 +192,7 @@ impl CapabilityBroker {
                 CapabilityTier::Blocked,
                 AuditDecision::Denied,
                 &reason,
-            );
+            )?;
             return Ok(EvaluationResult::Blocked { reason });
         }
 
@@ -140,7 +206,7 @@ impl CapabilityBroker {
                 if let Err(e) = resolve_beneath(&self.workspace_root, path) {
                     let reason = format!("path validation failed: {e}");
                     let db = self.db.lock().await;
-                    let _ = log_audit(
+                    log_audit(
                         db.conn(),
                         domain,
                         &action.target_summary(),
@@ -148,7 +214,7 @@ impl CapabilityBroker {
                         tier,
                         AuditDecision::Denied,
                         &reason,
-                    );
+                    )?;
                     return Ok(EvaluationResult::Blocked { reason });
                 }
             }
@@ -156,7 +222,7 @@ impl CapabilityBroker {
                 if let Err(e) = resolve_beneath(&self.workspace_root, from) {
                     let reason = format!("source path validation failed: {e}");
                     let db = self.db.lock().await;
-                    let _ = log_audit(
+                    log_audit(
                         db.conn(),
                         domain,
                         &action.target_summary(),
@@ -164,13 +230,13 @@ impl CapabilityBroker {
                         tier,
                         AuditDecision::Denied,
                         &reason,
-                    );
+                    )?;
                     return Ok(EvaluationResult::Blocked { reason });
                 }
                 if let Err(e) = resolve_beneath(&self.workspace_root, to) {
                     let reason = format!("destination path validation failed: {e}");
                     let db = self.db.lock().await;
-                    let _ = log_audit(
+                    log_audit(
                         db.conn(),
                         domain,
                         &action.target_summary(),
@@ -178,7 +244,7 @@ impl CapabilityBroker {
                         tier,
                         AuditDecision::Denied,
                         &reason,
-                    );
+                    )?;
                     return Ok(EvaluationResult::Blocked { reason });
                 }
             }
@@ -198,16 +264,17 @@ impl CapabilityBroker {
                 prompt: action.confirmation_prompt(),
                 created_at: now.to_rfc3339(),
                 expires_at: expires_at.to_rfc3339(),
+                state: TicketState::Pending,
             };
 
             let prompt = ticket.prompt.clone();
             self.tickets
                 .lock()
                 .await
-                .insert(ticket_id.clone(), (ticket, expires_at));
+                .insert(ticket_id.clone(), TicketEntry { ticket, expires_at });
 
             let db = self.db.lock().await;
-            let _ = log_audit(
+            log_audit(
                 db.conn(),
                 domain,
                 &action.target_summary(),
@@ -215,7 +282,7 @@ impl CapabilityBroker {
                 tier,
                 AuditDecision::Confirmed,
                 "held pending explicit user confirmation ticket",
-            );
+            )?;
 
             return Ok(EvaluationResult::RequiresConfirmation {
                 ticket_id,
@@ -226,7 +293,7 @@ impl CapabilityBroker {
 
         // 5. T0/T1 AUTO-APPROVAL
         let db = self.db.lock().await;
-        let _ = log_audit(
+        log_audit(
             db.conn(),
             domain,
             &action.target_summary(),
@@ -234,55 +301,181 @@ impl CapabilityBroker {
             tier,
             AuditDecision::Allowed,
             "authorized execution within boundaries",
-        );
+        )?;
 
         Ok(EvaluationResult::Allowed { action })
     }
 
-    /// Confirm and claim an action ticket issued during a T2/T3 evaluation.
-    pub async fn confirm_ticket(&self, ticket_id: &str) -> Result<ActionKind> {
+    /// Claim an action ticket issued during a T2/T3 evaluation.
+    ///
+    /// This is the exactly-once gate. The transition from `Pending` to
+    /// `Claimed` happens under the ticket lock, so a ticket can be claimed
+    /// exactly once no matter how many confirmations arrive at the same
+    /// moment. A second claim is refused.
+    ///
+    /// Before Phase 1 this method removed the ticket from the map and
+    /// returned the action *without executing it*, so the confirmation flow
+    /// ended in a description of an action that never happened.
+    pub async fn claim_ticket(&self, ticket_id: &str) -> Result<ActionKind> {
         let mut map = self.tickets.lock().await;
-        let (ticket, expires_at) = map.remove(ticket_id).ok_or_else(|| {
+        let entry = map.get_mut(ticket_id).ok_or_else(|| {
             OrionError::Security(format!("confirmation ticket '{ticket_id}' not found"))
         })?;
 
-        if Utc::now() > expires_at {
+        match entry.ticket.state {
+            TicketState::Pending => {}
+            TicketState::Claimed => {
+                return Err(OrionError::Security(format!(
+                    "confirmation ticket '{ticket_id}' has already been confirmed"
+                )));
+            }
+            TicketState::Executed => {
+                return Err(OrionError::Security(format!(
+                    "confirmation ticket '{ticket_id}' has already been executed"
+                )));
+            }
+            TicketState::Rejected => {
+                return Err(OrionError::Security(format!(
+                    "confirmation ticket '{ticket_id}' was rejected"
+                )));
+            }
+            TicketState::Expired => {
+                return Err(OrionError::Security(format!(
+                    "confirmation ticket '{ticket_id}' has expired"
+                )));
+            }
+        }
+
+        if Utc::now() > entry.expires_at {
+            entry.ticket.state = TicketState::Expired;
             return Err(OrionError::Security(format!(
                 "confirmation ticket '{ticket_id}' has expired"
             )));
         }
 
+        entry.ticket.state = TicketState::Claimed;
+        let action = entry.ticket.action.clone();
+        let tier = entry.ticket.tier;
+        let summary = action.target_summary();
+
+        // The confirmation is recorded before the action runs. If the record
+        // cannot be written, the action does not run either - an action that
+        // is not in the audit trail is not allowed to happen.
         let db = self.db.lock().await;
-        let _ = log_audit(
+        log_audit(
             db.conn(),
             Domain::Trusted,
-            &ticket.action.target_summary(),
-            &ticket.action.target_summary(),
-            ticket.tier,
-            AuditDecision::Allowed,
+            &summary,
+            &summary,
+            tier,
+            AuditDecision::Confirmed,
             "user explicitly confirmed ticket execution",
-        );
+        )?;
 
-        Ok(ticket.action)
+        Ok(action)
+    }
+
+    /// Record the outcome of a claimed ticket.
+    ///
+    /// Called after the action has run, so the audit log distinguishes an
+    /// action that was *attempted* from one that *succeeded*. Before Phase 1
+    /// the desktop commands wrote `outcome = 'ALLOWED'` unconditionally,
+    /// before the action ran, so a failure was recorded as a success.
+    pub async fn complete_ticket(&self, ticket_id: &str, succeeded: bool, detail: &str) {
+        let mut map = self.tickets.lock().await;
+        let Some(entry) = map.get_mut(ticket_id) else {
+            return;
+        };
+        entry.ticket.state = if succeeded {
+            TicketState::Executed
+        } else {
+            TicketState::Claimed
+        };
+        let summary = entry.ticket.action.target_summary();
+        let tier = entry.ticket.tier;
+
+        let db = self.db.lock().await;
+        // The action has already run, so a failure to record its outcome
+        // cannot undo it. It is reported loudly instead of being swallowed.
+        if let Err(e) = log_audit(
+            db.conn(),
+            Domain::Trusted,
+            &summary,
+            &summary,
+            tier,
+            if succeeded {
+                AuditDecision::Allowed
+            } else {
+                AuditDecision::Rejected
+            },
+            detail,
+        ) {
+            tracing::error!("could not record the outcome of ticket '{ticket_id}': {e}");
+        }
     }
 
     /// Reject and discard a pending confirmation ticket.
     pub async fn reject_ticket(&self, ticket_id: &str) -> Result<()> {
         let mut map = self.tickets.lock().await;
-        let entry = map.remove(ticket_id);
-        if let Some((ticket, _)) = entry {
-            let db = self.db.lock().await;
-            let _ = log_audit(
-                db.conn(),
-                Domain::Trusted,
-                &ticket.action.target_summary(),
-                &ticket.action.target_summary(),
-                ticket.tier,
-                AuditDecision::Denied,
-                "user explicitly cancelled confirmation ticket",
-            );
+        let Some(entry) = map.get_mut(ticket_id) else {
+            return Ok(());
+        };
+        if entry.ticket.state != TicketState::Pending {
+            return Err(OrionError::Security(format!(
+                "confirmation ticket '{ticket_id}' can no longer be rejected"
+            )));
         }
+        entry.ticket.state = TicketState::Rejected;
+        let summary = entry.ticket.action.target_summary();
+        let tier = entry.ticket.tier;
+
+        let db = self.db.lock().await;
+        log_audit(
+            db.conn(),
+            Domain::Trusted,
+            &summary,
+            &summary,
+            tier,
+            AuditDecision::Denied,
+            "user explicitly cancelled confirmation ticket",
+        )?;
         Ok(())
+    }
+
+    /// Record what actually happened when an allowed action ran.
+    ///
+    /// `evaluate` logs the *decision*. This logs the *result*. Before Phase 1
+    /// the desktop commands wrote `outcome = 'ALLOWED'` unconditionally,
+    /// before the action ran, so a failure was recorded as a success - and
+    /// they wrote it into a table that did not exist, so nothing was recorded
+    /// at all.
+    pub async fn record_outcome(&self, action: &ActionKind, succeeded: bool, detail: &str) {
+        let db = self.db.lock().await;
+        let summary = action.target_summary();
+        if let Err(e) = log_audit(
+            db.conn(),
+            Domain::Trusted,
+            &summary,
+            &summary,
+            action.default_tier(),
+            if succeeded {
+                AuditDecision::Allowed
+            } else {
+                AuditDecision::Rejected
+            },
+            detail,
+        ) {
+            tracing::error!("could not record the outcome of '{summary}': {e}");
+        }
+    }
+
+    /// The current state of a ticket, if it still exists.
+    pub async fn ticket_state(&self, ticket_id: &str) -> Option<TicketState> {
+        self.tickets
+            .lock()
+            .await
+            .get(ticket_id)
+            .map(|e| e.ticket.state)
     }
 
     /// Safely execute a T1 workspace write action with automatic undo journal snapshot.

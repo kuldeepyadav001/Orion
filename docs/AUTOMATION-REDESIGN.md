@@ -443,7 +443,9 @@ work, not Phase 0 omissions:
   deferred under the platform decision, not claimed as working.
 
 
-### Phase 1 — Plug in the safety system
+### Phase 1 — Plug in the safety system *(✅ done 2026-09-21)*
+
+**What it was**
 
 - Add the two missing action types (focus, close) and one for multi-step plans.
 - Fix the permission levels.
@@ -451,8 +453,51 @@ work, not Phase 0 omissions:
 - Route all 8 desktop commands and the voice path through the permission check.
 - Fix the audit log so it records what actually happened.
 
-**Done when:** a destructive action asks first; confirming runs it once; confirming
-twice does nothing; the log is accurate.
+**What changed**
+
+| Change | Where |
+|---|---|
+| The broker learned the capabilities it could not describe before: `DesktopFocusWindow`, `DesktopCloseWindow`, `DesktopWait`, and `DesktopPlan` (a typed list of steps) | `broker/tier.rs` |
+| The permission levels were corrected: launching and focusing an app are **T1** (reversible), closing a window is **T2** (destructive), and browser navigate and snapshot are **T3** (they make a network request) | `broker/tier.rs` |
+| A plan is priced as its **worst** step, and the confirmation prompt names **every** step, so a destructive step cannot hide behind a harmless one | `broker/tier.rs` |
+| A ticket has a real life: `Pending → Claimed → Executed`, plus `Rejected` and `Expired`. The move to `Claimed` happens under the ticket lock, so a ticket can be claimed **once** | `broker/mod.rs` |
+| `confirm_ticket` — which removed the ticket and returned a description of an action **without running it** — is gone. `claim_ticket` returns the action, and the command runs it | `broker/mod.rs`, `lib.rs` |
+| One **executor** runs every approved capability. Nothing else may touch the desktop or the network. It re-checks the allowlist, so no route into it can bypass the list | `src-tauri/src/executor.rs` (new) |
+| All 8 desktop commands, the browser commands, `web_search`, `browse_and_summarize` and the spoken desktop path now ask the broker first | `lib.rs` |
+| The spoken desktop path **plans** instead of acting. It produces a list of steps, the broker prices that list, and the executor runs it. A spoken "close my window" now asks first | `automation/plan.rs` (new) |
+| The audit table mismatch is fixed. The code wrote to `audit_log`; the schema only ever created `broker_audit_log`. Every write failed silently, so **nothing** was recorded — and the row was written *before* the action, so a failure was recorded as a success | `db.rs`, `lib.rs` |
+| There is now **one** audit table. A test pins that `audit_log` does not exist and that the real one is writable | `db.rs` |
+| A decision is never recorded into a discarded result. If the decision cannot be written, the action does not run. The *outcome* of an action is written after the action ran | `broker/mod.rs` |
+| The frontend shows what the broker wants to do, in plain words, and asks. Allow once, or deny | `src/ActionConfirmation.jsx` (new) |
+| The prompt is wired into the desktop panel, the browser panel and the chat. The chat raises it over `chat://confirmation` | `App.jsx`, `DesktopAutomationStudio.jsx`, `BrowserStudio.jsx` |
+| A confirmed navigation leaves the page in a cache, so the browser panel can show it without making a second request | `browser/mod.rs`, `lib.rs` |
+
+**Proof it works**
+
+- `a_ticket_can_be_claimed_exactly_once` — the second confirmation is refused.
+- `a_confirmed_action_runs_exactly_once` — the whole path, from the ticket to the
+  executor to the audit trail, and the action cannot run twice.
+- `there_is_exactly_one_audit_table_and_it_is_the_one_that_exists` — the schema
+  defect cannot come back.
+- The JavaScript suite checks, per command, that nothing reaches the browser or the
+  desktop without going through the broker.
+
+**Done when** — all met:
+
+- [x] A destructive action asks first.
+- [x] Confirming runs it once.
+- [x] Confirming twice does nothing.
+- [x] The log is accurate: it records the decision *and* the outcome, and a failure
+      is recorded as a failure.
+- [x] All 8 desktop commands, the browser commands and the spoken path go through
+      one authorisation point.
+
+**Still open from Phase 1**
+
+- The confirmation prompt is a panel. The voice flow still needs to *ask out loud*
+  and listen for the answer — that is Phase 5.
+- The spoken path still matches keywords to work out what is wanted. It now asks
+  before it acts, but it still guesses. That is Phase 2.
 
 ### Phase 2 — Make Orion understand commands
 

@@ -16,6 +16,7 @@ import DocumentCard from "./DocumentCard";
 import EmailStudio from "./EmailStudio";
 import BrowserStudio from "./BrowserStudio";
 import DesktopAutomationStudio from "./DesktopAutomationStudio";
+import ActionConfirmation from "./ActionConfirmation";
 import AiOrb from "./AiOrb";
 import {
   IconMessageSquare,
@@ -344,6 +345,10 @@ export default function App() {
   const [showDesktopStudio, setShowDesktopStudio] = useState(false);
   const [webSearchEnabled, setWebSearchEnabled] = useState(false);
   const [webSearchingQuery, setWebSearchingQuery] = useState(null);
+  // A spoken request that changes the computer waits here for the user's
+  // permission. Before Phase 1 the chat path acted on the desktop without
+  // asking, because the capability broker was never consulted.
+  const [chatConfirmation, setChatConfirmation] = useState(null);
 
   // Flexible resizable sidebar state
   const [sidebarWidth, setSidebarWidth] = useState(() => {
@@ -1217,6 +1222,22 @@ export default function App() {
       }
     });
 
+    // The backend raises this when a spoken request needs the user's
+    // permission before it changes anything. The prompt is shown, and the
+    // ticket is claimed exactly once when the user allows it.
+    const unlistenConfirmation = listen("chat://confirmation", (e) => {
+      const payload = e.payload || {};
+      setChatConfirmation({
+        ticket_id: payload.ticket_id,
+        tier: payload.tier,
+        prompt: payload.prompt,
+        success_message: payload.success_message,
+        failure_message: payload.failure_message,
+      });
+      pending.current = "";
+      setStreaming(false);
+    });
+
     const unlistenErr = listen("chat://error", (e) => {
       pending.current = "";
       setStreaming(false);
@@ -1238,6 +1259,7 @@ export default function App() {
     return () => {
       unlistenToken.then((f) => f());
       unlistenDone.then((f) => f());
+      unlistenConfirmation.then((f) => f());
       unlistenErr.then((f) => f());
     };
   }, []);
@@ -2418,6 +2440,42 @@ export default function App() {
           }}
         />
       )}
+
+      {/* A spoken request that changes the computer waits for permission
+          here. Nothing on the computer changes until the user allows it. */}
+      <ActionConfirmation
+        confirmation={chatConfirmation}
+        onResolved={({ approved, result }) => {
+          const pendingConfirmation = chatConfirmation;
+          setChatConfirmation(null);
+          if (!approved) {
+            const text =
+              pendingConfirmation?.failure_message ||
+              "I did not do that. Nothing was changed.";
+            setMessages((prev) => [...prev, { role: "assistant", content: text }]);
+            return;
+          }
+          // The friendly message wins over the executor's summary: the
+          // user asked a question, and "I have opened Calculator on your
+          // screen" is the answer to it.
+          const text =
+            pendingConfirmation?.success_message ||
+            result ||
+            "Done.";
+          setMessages((prev) => [...prev, { role: "assistant", content: text }]);
+          if (autoSpeakRef.current) {
+            speakTextRef.current?.(cleanForSpeech(text));
+          }
+        }}
+        onDismiss={() => {
+          const pendingConfirmation = chatConfirmation;
+          setChatConfirmation(null);
+          const text =
+            pendingConfirmation?.failure_message ||
+            "I did not do that. Nothing was changed.";
+          setMessages((prev) => [...prev, { role: "assistant", content: text }]);
+        }}
+      />
 
       {showOnboarding && (
         <OnboardingWizard

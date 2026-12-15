@@ -45,11 +45,12 @@
 | `residency.rs` | | Model residency, persona routing, sequential swap |
 | `persona.rs` | | Persona registry and prompt assembly |
 | `voice/` | M4 | Audio capture, Whisper STT, Piper TTS, wake word |
-| `broker/` | M5 | Capability tiers, allowlist, audit log, undo journal, path rules — **implemented and tested, but not yet in the production action path** |
+| `broker/` | M5 | Capability tiers, allowlist, audit log, undo journal, path rules — **the single authorisation point for every capability** (Phase 1) |
 | `search.rs` | | Web search for live answers |
 | `email/` | M7 | IMAP sync and SMTP send |
 | `browser/` | M8 | Accessibility-tree driver over HTTP fetch — **not yet a browser process** |
-| `automation/` | M9 | OS UI automation: keyword detector, platform driver, synthesized accessibility tree |
+| `automation/` | M9 | OS UI automation: keyword planner, allowlist, platform driver, synthesized accessibility tree |
+| `executor.rs` | | **The one place an approved capability acts.** Nothing else may touch the desktop or the network |
 
 Every module listed above exists in the tree. The remaining work is
 measurement and polish, not scaffolding — see the gap ledger in
@@ -59,6 +60,23 @@ measurement and polish, not scaffolding — see the gap ledger in
 polish. It has an assessment, a proof-of-concept suite and a staged plan of its
 own in [`AUTOMATION-REDESIGN.md`](AUTOMATION-REDESIGN.md). Read that before
 relying on anything in `automation/` or `broker/`.
+
+## Data flow — a capability
+
+```
+a capability is asked for
+   → broker.evaluate(directive, action)     ← the single authorisation point
+       ├── Blocked               → nothing runs; the reason is recorded
+       ├── RequiresConfirmation  → a ticket is issued; the user is asked
+       │                           → claim_ticket  ← once only
+       │                           → executor.execute  ← the action runs
+       │                           → complete_ticket ← the outcome is recorded
+       └── Allowed (T0/T1)       → executor.execute  ← the action runs
+                                   → record_outcome   ← the outcome is recorded
+```
+
+Every step writes to `broker_audit_log`. A decision that cannot be written is
+not taken.
 
 ## Data flow — a chat turn
 
@@ -80,12 +98,16 @@ Cancellation sets an atomic flag the stream loop checks per chunk.
 1. **The webview is untrusted.** Every capability is an explicit command.
 2. **The sidecar is unreachable off-machine.** Loopback, ephemeral port, per-session token.
 3. **Untrusted content never reaches a tool-capable context.** (Enforced from M5.)
-   — *Held today by construction rather than by enforcement: the domain
-   firewall lives in `broker/domain.rs` and is applied by
-   `CapabilityBroker::evaluate`, which is not yet in the production action
-   path. See `AUTOMATION-REDESIGN.md`.*
+   — *Enforced in the production action path since Phase 1: the domain
+   firewall in `broker/domain.rs` is applied by `CapabilityBroker::evaluate`,
+   and every capability — desktop, browser, network and the spoken path —
+   goes through it.*
 4. **Schema changes go through the migration ladder.** Never `CREATE TABLE IF NOT EXISTS`.
 5. **One database file.** Backup = copy; uninstall = delete a folder.
+6. **One authorisation point.** Every capability is evaluated by
+   `CapabilityBroker::evaluate` before it runs, and only `executor.rs` may act
+   on the result. A capability above T1 is held for the user's confirmation
+   and can be claimed exactly once.
 
 ## Notable choices
 

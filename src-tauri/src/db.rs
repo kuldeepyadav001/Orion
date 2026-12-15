@@ -955,6 +955,50 @@ mod tests {
         assert_eq!(db.user_version().unwrap(), SCHEMA_VERSION);
     }
 
+    /// Regression test for the Phase 1 audit defect.
+    ///
+    /// Several commands wrote their audit rows into a table called
+    /// `audit_log`, but the schema only ever created `broker_audit_log`.
+    /// Every one of those writes failed silently, so the audit trail was
+    /// empty and nothing noticed.
+    ///
+    /// This test pins the truth: there is exactly one audit table, it is the
+    /// one the broker writes to, and the old name does not exist.
+    #[test]
+    fn there_is_exactly_one_audit_table_and_it_is_the_one_that_exists() {
+        let (db, _g) = temp_db();
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap();
+        let tables: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+
+        assert!(
+            tables.contains(&"broker_audit_log".to_string()),
+            "the audit table must exist, found: {tables:?}"
+        );
+        assert!(
+            !tables.contains(&"audit_log".to_string()),
+            "`audit_log` must not exist: writes to it failed silently.              Use `broker_audit_log` through `broker::log_audit`. Found: {tables:?}"
+        );
+
+        // And the table that exists is one a row can actually be written to.
+        crate::broker::log_audit(
+            db.conn(),
+            crate::broker::Domain::Trusted,
+            "schema_check",
+            "schema_check",
+            crate::broker::CapabilityTier::T0Read,
+            crate::broker::AuditDecision::Allowed,
+            "the audit table is writable",
+        )
+        .unwrap();
+    }
+
     #[test]
     fn migration_is_idempotent() {
         let (db, _g) = temp_db();

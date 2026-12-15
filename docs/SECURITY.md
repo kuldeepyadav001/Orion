@@ -14,32 +14,30 @@ dangerous.
 
 > ### ⚠️ Current state of the controls below
 >
-> The architecture described in this document is the **target**, and the
-> **capability broker is not yet in the production path**. A full assessment of
-> the gap — including an executable proof-of-concept for each finding — is in
-> [`AUTOMATION-REDESIGN.md`](docs/AUTOMATION-REDESIGN.md).
+> The architecture described in this document is the **target**. A full
+> assessment of the gap — including an executable proof-of-concept for each
+> finding — is in [`AUTOMATION-REDESIGN.md`](docs/AUTOMATION-REDESIGN.md).
 >
-> Stated plainly, because an overclaiming threat model is its own security
-> problem:
+> **Since Phase 1 the capability broker is in the production path.** Every
+> capability Orion can act on — the eight `desktop_*` commands, the browser
+> commands, `web_search`, `browse_and_summarize` and the spoken desktop path
+> — is evaluated by `CapabilityBroker::evaluate`, and only `executor.rs` may
+> act on the result. A capability above T1 is held for the user's
+> confirmation and can be claimed exactly once.
 >
-> - `CapabilityBroker::evaluate` — the tier assignment, the domain firewall, the
->   path containment and the confirmation tickets — has **zero production
->   callers**. It is fully implemented and fully tested, and it is not in the
->   path of any action Orion takes.
-> - The autonomous desktop hook and the eight `desktop_*` commands reach the
->   operating system with only the **global action opt-in** in front of them.
->   The opt-in is real and it is off by default; there is no tier, no ticket
->   and no confirmation behind it.
-> - `broker_confirm_ticket` confirms a ticket and returns a **string**. It does
->   not dispatch the action, so the exactly-once dispatch contract does not yet
->   exist.
-> - The browser driver performs outbound HTTP requests. `browser_snapshot` —
->   which performs one — is now behind the action opt-in, and `browser_status`
->   no longer makes a request at all.
+> What is still true, and is not a small thing:
 >
-> Every claim further down that says a control "is enforced" should be read as
-> "is implemented in `broker/`, and is not yet wired to a production path".
-> Section 9 lists the exact corrections.
+> - The **global action opt-in** is still the first gate. It is off by
+>   default. The tiers sit *behind* it, not instead of it.
+> - The browser driver performs outbound HTTP requests, so browser
+>   navigation and snapshot are **T3** and need the user's confirmation.
+>   `browser_status` makes no request at all.
+> - The **undo journal does not yet restore external side effects**: a file
+>   deleted through the broker is recorded, not restored.
+> - The desktop driver is an **accessibility/HTTP driver**, not a real
+>   browser process or a real accessibility bridge. See "Still open" below.
+>
+> Section 9 lists the exact corrections, including the ones Phase 1 closed.
 
 ---
 
@@ -117,9 +115,11 @@ Implemented today:
 - CI blocks committed credentials and model weights.
 - **Capability broker** (`src-tauri/src/broker/`): tiered capabilities T0-T3 plus
   `BLOCKED`, an allowlist, path rules, and an **append-only audit log** in an immutable
-  SQLite WAL with an **undo journal**. Document/action separation is *designed* to be
-  enforced at the broker, not at the call site — **but the broker is not in the
-  call path yet** (see the notice at the top of this document).
+  SQLite WAL with an **undo journal**. Document/action separation is enforced at the
+  broker, not at the call site — **and the broker is in the call path** (Phase 1).
+- **One executor** (`src-tauri/src/executor.rs`): the only place an approved
+  capability acts. Nothing else in the tree may touch the desktop or the
+  network, and the executor re-checks the application allowlist.
 - **PIN screen lock** — salted SHA-256, never stored in the clear.
 - **Actions off by default** — a global opt-in (`src-tauri/src/actions.rs`)
   with an explicit warning screen at first launch. Until the user accepts
@@ -141,10 +141,10 @@ Implemented today:
 
 Still open:
 
-- **The broker is not in the production path.** `CapabilityBroker::evaluate` has zero
-  production callers; the desktop automation path and the direct `desktop_*` commands
-  reach the operating system behind the global opt-in alone. This is Phase 1 of
-  `AUTOMATION-REDESIGN.md`.
+- ~~**The broker is not in the production path.**~~ **Closed in Phase 1.**
+  `CapabilityBroker::evaluate` now has production callers for every capability,
+  and the desktop automation path and the direct `desktop_*` commands reach the
+  operating system only through it.
 - The broker's tier enforcement is implemented and tested, but the **undo journal does
   not yet restore external side effects** (a file deleted through the broker is recorded,
   not restored).
@@ -159,7 +159,9 @@ Still open:
   Neither is `browser_snapshot` or `desktop_snapshot`.
 
 **Target state: no action or tool capability ships without the broker in the path.**
-Today that is not yet true, and this document no longer claims it is.
+That is now true. The spoken desktop path was the last hold-out: it used to
+match keywords and act directly, and it now produces a *plan* that the broker
+prices before anything runs.
 
 ---
 
