@@ -26,7 +26,7 @@ pub use audit::{
 };
 pub use domain::{Directive, Domain, DomainSource};
 pub use path::{is_blocked_system_path, resolve_beneath};
-pub use tier::{ActionKind, CapabilityTier};
+pub use tier::{ActionKind, CapabilityStep, CapabilityTier, DesktopActionStep};
 
 /// Lifespan of an interactive confirmation ticket (seconds).
 const TICKET_TTL_SECS: i64 = 120;
@@ -77,6 +77,41 @@ pub struct ConfirmationTicket {
     pub state: TicketState,
 }
 
+/// The outcome of evaluating a *plan* through the broker.
+///
+/// # WHY A PLAN HAS ITS OWN VERDICT
+///
+/// The product decision is that every step of a multi-step command is
+/// approved separately. A plan priced as one action gets one prompt, and
+/// the user approves the whole workflow in one go — which is exactly the
+/// thing the decision rules out. A destructive step cannot hide behind a
+/// harmless one when each step is put to the user on its own.
+///
+/// So a plan is evaluated step by step, and the first step is what waits
+/// for the user. The rest are issued one at a time as each step is
+/// approved and run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PlanEvaluation {
+    /// Every step is authorised and can run as one action.
+    Allowed { action: ActionKind },
+    /// The first step needs the user's approval.
+    RequiresApproval {
+        /// The ticket for this step.
+        ticket_id: String,
+        /// The tier of this step.
+        tier: CapabilityTier,
+        /// The prompt for this step.
+        prompt: String,
+        /// Which step this is, counting from zero.
+        step_index: usize,
+        /// How many steps the plan has.
+        step_count: usize,
+    },
+    /// Permanently blocked or domain security violation.
+    Blocked { reason: String },
+}
+
 /// The outcome of evaluating an action request through the broker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -116,6 +151,22 @@ pub enum ActionOutcome {
         /// The prompt to show the user.
         prompt: String,
     },
+    /// One step of a multi-step plan ran, and the next step needs the
+    /// user's approval.
+    ///
+    /// A plan is not approved in one go. Each step is put to the user on
+    /// its own, and this is what says "that one is done, here is the
+    /// next".
+    StepApproved {
+        /// What the step reported.
+        result: String,
+        /// The ticket for the next step.
+        ticket_id: String,
+        /// The tier of the next step.
+        tier: String,
+        /// The prompt for the next step.
+        prompt: String,
+    },
 }
 
 /// The centralized Capability Broker coordinating security rules across Orion.
@@ -123,12 +174,37 @@ pub struct CapabilityBroker {
     db: Arc<Mutex<Db>>,
     workspace_root: PathBuf,
     tickets: Mutex<HashMap<String, TicketEntry>>,
+    /// The plans being approved one step at a time.
+    plans: Mutex<HashMap<String, PlanSession>>,
 }
 
 /// A ticket plus the moment it stops being claimable.
 struct TicketEntry {
     ticket: ConfirmationTicket,
     expires_at: chrono::DateTime<Utc>,
+    /// The plan this ticket is one step of, when it is one.
+    plan: Option<PlanRef>,
+}
+
+/// Which plan a ticket belongs to, and which step of it.
+#[derive(Debug, Clone)]
+struct PlanRef {
+    plan_id: String,
+    /// The step this ticket authorises, counting from zero.
+    step_index: usize,
+}
+
+/// A plan whose steps are being approved one at a time.
+#[derive(Debug, Clone)]
+struct PlanSession {
+    /// The steps that have not been approved yet.
+    remaining: Vec<crate::broker::tier::CapabilityStep>,
+    /// The step the next ticket will authorise.
+    next_index: usize,
+    /// The total number of steps in the plan.
+    total: usize,
+    /// Set when the user declined, so no further step is ever issued.
+    cancelled: bool,
 }
 
 impl CapabilityBroker {
@@ -141,6 +217,7 @@ impl CapabilityBroker {
             db,
             workspace_root,
             tickets: Mutex::new(HashMap::new()),
+            plans: Mutex::new(HashMap::new()),
         }
     }
 
@@ -268,10 +345,14 @@ impl CapabilityBroker {
             };
 
             let prompt = ticket.prompt.clone();
-            self.tickets
-                .lock()
-                .await
-                .insert(ticket_id.clone(), TicketEntry { ticket, expires_at });
+            self.tickets.lock().await.insert(
+                ticket_id.clone(),
+                TicketEntry {
+                    ticket,
+                    expires_at,
+                    plan: None,
+                },
+            );
 
             let db = self.db.lock().await;
             log_audit(
@@ -304,6 +385,265 @@ impl CapabilityBroker {
         )?;
 
         Ok(EvaluationResult::Allowed { action })
+    }
+
+    /// Evaluate a plan, one step at a time.
+    ///
+    /// # WHY THIS EXISTS
+    ///
+    /// A plan priced as one action gets one prompt. The user approves the
+    /// whole workflow in a single yes, and a destructive step can hide
+    /// behind a harmless one — the prompt names every step, but the
+    /// answer is about the whole thing.
+    ///
+    /// The product decision is that every step of a multi-step command is
+    /// checked *and approved* separately. So a plan is taken apart here:
+    /// each step is tiered on its own, the first step is what waits for
+    /// the user, and the next step is only issued once the previous one
+    /// has been approved and run.
+    ///
+    /// A single-step plan is not a multi-step plan, so it is priced the
+    /// ordinary way — it is one action and gets one verdict.
+    pub async fn evaluate_plan(
+        &self,
+        directive: &Directive,
+        steps: Vec<crate::broker::tier::CapabilityStep>,
+    ) -> Result<PlanEvaluation> {
+        // An empty plan does nothing, and is not an authorisation to do
+        // anything.
+        if steps.is_empty() {
+            return Ok(PlanEvaluation::Blocked {
+                reason: "the plan has no steps".to_string(),
+            });
+        }
+
+        // The domain boundary applies to the whole plan, exactly as it
+        // applies to a single action.
+        let domain = directive.source.domain();
+        if !directive.source.is_trusted() {
+            let reason = format!(
+                "untrusted domain source ({}) attempted to invoke a multi-step plan",
+                directive.source.domain()
+            );
+            let db = self.db.lock().await;
+            log_audit(
+                db.conn(),
+                domain,
+                "multi-step plan",
+                "multi-step plan",
+                CapabilityTier::T3System,
+                AuditDecision::Rejected,
+                &reason,
+            )?;
+            return Ok(PlanEvaluation::Blocked { reason });
+        }
+
+        // Every step is tiered on its own, and a blocked step blocks the
+        // whole plan. There is no such thing as a plan with one forbidden
+        // step in it.
+        let mut highest = CapabilityTier::T0Read;
+        for step in &steps {
+            let action = step.to_action_kind();
+            let tier = action.default_tier();
+            if tier.is_blocked() {
+                let reason = format!(
+                    "'{}' is permanently blocked by security policy",
+                    action.target_summary()
+                );
+                let db = self.db.lock().await;
+                log_audit(
+                    db.conn(),
+                    domain,
+                    &action.target_summary(),
+                    &action.target_summary(),
+                    tier,
+                    AuditDecision::Denied,
+                    &reason,
+                )?;
+                return Ok(PlanEvaluation::Blocked { reason });
+            }
+            highest = highest.max(tier);
+        }
+
+        // One step is one action. It is priced the ordinary way.
+        if steps.len() == 1 {
+            let action = ActionKind::Plan { steps };
+            return match self.evaluate(directive, action).await? {
+                EvaluationResult::Allowed { action } => Ok(PlanEvaluation::Allowed { action }),
+                EvaluationResult::RequiresConfirmation {
+                    ticket_id,
+                    tier,
+                    prompt,
+                } => Ok(PlanEvaluation::RequiresApproval {
+                    ticket_id,
+                    tier,
+                    prompt,
+                    step_index: 0,
+                    step_count: 1,
+                }),
+                EvaluationResult::Blocked { reason } => Ok(PlanEvaluation::Blocked { reason }),
+            };
+        }
+
+        // A multi-step plan. The steps are held, and the first one waits
+        // for the user.
+        let plan_id = uuid::Uuid::new_v4().to_string();
+        let total = steps.len();
+        {
+            let mut plans = self.plans.lock().await;
+            plans.insert(
+                plan_id.clone(),
+                PlanSession {
+                    remaining: steps.clone(),
+                    next_index: 0,
+                    total,
+                    cancelled: false,
+                },
+            );
+        }
+
+        let (ticket_id, tier, prompt) = self
+            .issue_step_ticket(&plan_id, 0, total, &steps[0])
+            .await?;
+
+        let db = self.db.lock().await;
+        log_audit(
+            db.conn(),
+            domain,
+            "multi-step plan",
+            "multi-step plan",
+            highest,
+            AuditDecision::Confirmed,
+            "held pending explicit user confirmation of each step",
+        )?;
+
+        Ok(PlanEvaluation::RequiresApproval {
+            ticket_id,
+            tier,
+            prompt,
+            step_index: 0,
+            step_count: total,
+        })
+    }
+
+    /// Issue the ticket for one step of a plan.
+    ///
+    /// The ticket holds the step itself, not the plan, so a claim runs one
+    /// step and one step only.
+    async fn issue_step_ticket(
+        &self,
+        plan_id: &str,
+        step_index: usize,
+        step_count: usize,
+        step: &crate::broker::tier::CapabilityStep,
+    ) -> Result<(String, CapabilityTier, String)> {
+        let action = step.to_action_kind();
+        let tier = action.default_tier();
+        let ticket_id = uuid::Uuid::new_v4().to_string();
+        let now = Utc::now();
+        let expires_at = now + Duration::seconds(TICKET_TTL_SECS);
+
+        // The prompt names the step and says where it sits in the plan,
+        // so the user knows there are more to come.
+        let prompt = format!(
+            "Step {} of {}:\n\n{}",
+            step_index + 1,
+            step_count,
+            action.confirmation_prompt()
+        );
+
+        let ticket = ConfirmationTicket {
+            id: ticket_id.clone(),
+            action,
+            tier,
+            prompt: prompt.clone(),
+            created_at: now.to_rfc3339(),
+            expires_at: expires_at.to_rfc3339(),
+            state: TicketState::Pending,
+        };
+
+        self.tickets.lock().await.insert(
+            ticket_id.clone(),
+            TicketEntry {
+                ticket,
+                expires_at,
+                plan: Some(PlanRef {
+                    plan_id: plan_id.to_string(),
+                    step_index,
+                }),
+            },
+        );
+
+        Ok((ticket_id, tier, prompt))
+    }
+
+    /// The next step of a plan, once the current one has been run.
+    ///
+    /// Returns `None` when the plan is finished, when the user declined,
+    /// or when there is no such plan.
+    pub async fn next_plan_step(
+        &self,
+        ticket_id: &str,
+    ) -> Result<Option<(String, CapabilityTier, String)>> {
+        let plan_ref = {
+            let map = self.tickets.lock().await;
+            map.get(ticket_id).and_then(|e| e.plan.clone())
+        };
+        let Some(plan_ref) = plan_ref else {
+            return Ok(None);
+        };
+
+        let next_step = {
+            let mut plans = self.plans.lock().await;
+            let Some(session) = plans.get_mut(&plan_ref.plan_id) else {
+                return Ok(None);
+            };
+            if session.cancelled {
+                return Ok(None);
+            }
+            // The step this ticket authorised is the one that has just
+            // run, so the next one is the one after it.
+            let index = plan_ref.step_index + 1;
+            if index >= session.total {
+                session.remaining.clear();
+                return Ok(None);
+            }
+            let step = session.remaining[index].clone();
+            session.next_index = index;
+            step
+        };
+
+        let total = {
+            let plans = self.plans.lock().await;
+            plans.get(&plan_ref.plan_id).map(|s| s.total).unwrap_or(0)
+        };
+
+        let (ticket_id, tier, prompt) = self
+            .issue_step_ticket(
+                &plan_ref.plan_id,
+                plan_ref.step_index + 1,
+                total,
+                &next_step,
+            )
+            .await?;
+
+        Ok(Some((ticket_id, tier, prompt)))
+    }
+
+    /// Cancel a plan, so no further step is ever issued.
+    pub async fn cancel_plan(&self, ticket_id: &str) {
+        let plan_ref = {
+            let map = self.tickets.lock().await;
+            map.get(ticket_id).and_then(|e| e.plan.clone())
+        };
+        let Some(plan_ref) = plan_ref else {
+            return;
+        };
+        let mut plans = self.plans.lock().await;
+        if let Some(session) = plans.get_mut(&plan_ref.plan_id) {
+            session.cancelled = true;
+            session.remaining.clear();
+        }
     }
 
     /// Claim an action ticket issued during a T2/T3 evaluation.
@@ -416,29 +756,43 @@ impl CapabilityBroker {
 
     /// Reject and discard a pending confirmation ticket.
     pub async fn reject_ticket(&self, ticket_id: &str) -> Result<()> {
-        let mut map = self.tickets.lock().await;
-        let Some(entry) = map.get_mut(ticket_id) else {
-            return Ok(());
-        };
-        if entry.ticket.state != TicketState::Pending {
-            return Err(OrionError::Security(format!(
-                "confirmation ticket '{ticket_id}' can no longer be rejected"
-            )));
+        // The ticket lock is taken and released around each step. Holding
+        // it across `cancel_plan` — which asks for it again — would
+        // deadlock the whole broker.
+        let summary;
+        let tier;
+        {
+            let mut map = self.tickets.lock().await;
+            let Some(entry) = map.get_mut(ticket_id) else {
+                return Ok(());
+            };
+            if entry.ticket.state != TicketState::Pending {
+                return Err(OrionError::Security(format!(
+                    "confirmation ticket '{ticket_id}' can no longer be rejected"
+                )));
+            }
+            entry.ticket.state = TicketState::Rejected;
+            summary = entry.ticket.action.target_summary();
+            tier = entry.ticket.tier;
         }
-        entry.ticket.state = TicketState::Rejected;
-        let summary = entry.ticket.action.target_summary();
-        let tier = entry.ticket.tier;
 
-        let db = self.db.lock().await;
-        log_audit(
-            db.conn(),
-            Domain::Trusted,
-            &summary,
-            &summary,
-            tier,
-            AuditDecision::Denied,
-            "user explicitly cancelled confirmation ticket",
-        )?;
+        {
+            let db = self.db.lock().await;
+            log_audit(
+                db.conn(),
+                Domain::Trusted,
+                &summary,
+                &summary,
+                tier,
+                AuditDecision::Denied,
+                "user explicitly cancelled confirmation ticket",
+            )?;
+        }
+
+        // Declining one step of a plan declines the rest of it. Nothing
+        // after this point runs.
+        self.cancel_plan(ticket_id).await;
+
         Ok(())
     }
 

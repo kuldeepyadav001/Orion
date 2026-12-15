@@ -171,6 +171,73 @@ impl OsDriver {
         ))
     }
 
+    /// Opens a folder in the file manager.
+    ///
+    /// The path is never taken from the user's words. It has already been
+    /// resolved from the fixed list of well-known folders by the intent
+    /// step, so what arrives here is a path the operating system itself
+    /// named.
+    pub async fn open_folder(&self, path: &std::path::Path) -> Result<String> {
+        if !path.is_dir() {
+            return Err(OrionError::Config(format!(
+                "That folder is not there: {}",
+                path.display()
+            )));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            Command::new("explorer")
+                .arg(path)
+                .spawn()
+                .map_err(|e| OrionError::Config(format!("Could not open the folder: {e}")))?;
+            return Ok(format!("Opened the folder '{}'.", path.display()));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("open")
+                .arg(path)
+                .spawn()
+                .map_err(|e| OrionError::Config(format!("Could not open the folder: {e}")))?;
+            return Ok(format!("Opened the folder '{}'.", path.display()));
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            // `xdg-open` is the desktop's own handler. It takes the path as
+            // an argument, so no shell is involved and the path is never
+            // re-read as a command.
+            if let Some(program) = super::apps::find_on_path("xdg-open") {
+                Command::new(program)
+                    .arg(path)
+                    .spawn()
+                    .map_err(|e| OrionError::Config(format!("Could not open the folder: {e}")))?;
+                return Ok(format!("Opened the folder '{}'.", path.display()));
+            }
+
+            // No desktop handler: open the file manager directly, with the
+            // folder as its argument.
+            let candidates = super::apps::resolve("explorer")
+                .map(|entry| entry.linux.to_vec())
+                .unwrap_or_default();
+            let found = candidates
+                .iter()
+                .find_map(|name| super::apps::find_on_path(name))
+                .ok_or_else(|| {
+                    OrionError::Config(
+                        "No file manager is installed on this system, so the folder could not be opened."
+                            .to_string(),
+                    )
+                })?;
+            Command::new(found)
+                .arg(path)
+                .spawn()
+                .map_err(|e| OrionError::Config(format!("Could not open the folder: {e}")))?;
+            Ok(format!("Opened the folder '{}'.", path.display()))
+        }
+    }
+
     /// Closes a running window or process gracefully.
     pub async fn close_window(&self, target: &str) -> Result<String> {
         let clean_target = target.trim();

@@ -36,10 +36,20 @@ export default function ActionConfirmation({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  // The step currently being approved.
+  //
+  // A multi-step plan is approved one step at a time: the backend runs
+  // the step the user allowed and hands back the next one, and the same
+  // dialog asks about that. The step the user is looking at is local
+  // state, because it changes without the parent knowing.
+  const [step, setStep] = useState(null);
 
-  if (!confirmation) return null;
+  // A new confirmation replaces whatever was being asked about.
+  const current = step ?? confirmation;
 
-  const { ticket_id: ticketId, tier, prompt } = confirmation;
+  if (!current) return null;
+
+  const { ticket_id: ticketId, tier, prompt } = current;
 
   const resolve = async (approved) => {
     if (busy) return;
@@ -48,12 +58,26 @@ export default function ActionConfirmation({
     try {
       if (approved) {
         const outcome = await invoke("broker_confirm_ticket", { ticketId });
+        // The backend says another step of the same plan needs its own
+        // approval. The dialog stays open and asks about that one.
+        if (outcome?.status === "step_approved") {
+          setStep({
+            ticket_id: outcome.ticket_id,
+            tier: outcome.tier,
+            prompt: outcome.prompt,
+            success_message: current.success_message,
+            failure_message: current.failure_message,
+          });
+          return;
+        }
+        setStep(null);
         onResolved?.({
           approved: true,
           result: outcome?.result ?? String(outcome ?? ""),
         });
       } else {
         await invoke("broker_reject_ticket", { ticketId });
+        setStep(null);
         onResolved?.({ approved: false, result: "You declined this action." });
       }
     } catch (e) {

@@ -327,6 +327,10 @@ pub fn chat_server_args(
         port.to_string(),
         "--api-key".into(),
         auth_token.into(),
+        // The Jinja chat template. Without it llama-server refuses any
+        // request carrying a `tools` array, which is how the intent step
+        // asks the model for a structured answer.
+        "--jinja".into(),
         "--ctx-size".into(),
         ctx.to_string(),
         "--threads".into(),
@@ -486,6 +490,8 @@ mod tests {
         assert!(joined.contains("--threads 2"));
         assert!(joined.contains("--model /models/m.gguf"));
         assert!(joined.contains("--api-key tok"));
+        // Tool calling needs the Jinja chat template.
+        assert!(joined.contains("--jinja"));
     }
 
     #[test]

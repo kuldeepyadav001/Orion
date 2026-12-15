@@ -1057,12 +1057,26 @@ async function runTests() {
   // name can never reach the operating system, and a launch failure is
   // reported rather than swallowed.
   const automationRs = readFileSync(resolve(root, "src-tauri/src/automation/mod.rs"), "utf-8");
-  const planRs = readFileSync(resolve(root, "src-tauri/src/automation/plan.rs"), "utf-8");
+  const intentCapabilityRs = readFileSync(
+    resolve(root, "src-tauri/src/intent/capability.rs"),
+    "utf-8"
+  );
   const driverRs = readFileSync(resolve(root, "src-tauri/src/automation/driver.rs"), "utf-8");
   assert(
-    /apps::resolve\(app_name\)\.is_none\(\)|apps::resolve\(app_name\)/.test(planRs) &&
-      /let Some\(entry\) = apps::resolve/.test(planRs),
-    "The generic open branch refuses anything off the allowlist"
+    /apps::resolve\(target\)/.test(intentCapabilityRs) &&
+      /apps::refusal_message/.test(intentCapabilityRs),
+    "The intent step refuses anything off the application allowlist"
+  );
+  // A folder is not an application: the words name a folder from a fixed
+  // list, and the path comes from the operating system.
+  assert(
+    /folders::resolve\(target\)/.test(intentCapabilityRs) &&
+      /folders::path_for/.test(intentCapabilityRs),
+    "A folder is resolved from the known list, never from the user's words"
+  );
+  assert(
+    /apps::resolve\(app_name\)\.is_none\(\)|apps::resolve\(app_name\)/.test(driverRs),
+    "The launcher refuses anything off the allowlist as well"
   );
   // Strip the comment lines first: the doc comment that explains the old
   // behaviour mentions the discarded call by name.
@@ -1083,16 +1097,16 @@ async function runTests() {
   // The two paths that act without the user clicking anything are the
   // ones that matter most, so they are checked separately.
   assert(
-    /let desktop_allowed = actions_enabled;/.test(actionsLib) &&
-      /automation::plan_autonomous_desktop_action/.test(actionsLib),
-    "The autonomous desktop hook runs only when actions are enabled"
+    /let intent_outcome = if actions_enabled/.test(actionsLib) &&
+      /intent::decide::plan/.test(actionsLib),
+    "The intent step runs only when actions are enabled"
   );
-  // The autonomous hook used to reach straight into the operating system.
+  // The intent hook used to reach straight into the operating system.
   // It must now only plan: the plan is what the broker prices.
   assert(
     !/detect_and_execute_desktop_action/.test(actionsLib) &&
       !/detect_and_execute_desktop_action/.test(automationRs),
-    "The autonomous desktop hook plans instead of executing"
+    "The intent step plans instead of executing"
   );
   assert(
     /let search_intent_query = if actions_enabled/.test(actionsLib),
@@ -1212,7 +1226,7 @@ async function runTests() {
   const brokerRs = readFileSync(resolve(root, "src-tauri/src/broker/mod.rs"), "utf-8");
   const tierRs = readFileSync(resolve(root, "src-tauri/src/broker/tier.rs"), "utf-8");
   const executorRs = readFileSync(resolve(root, "src-tauri/src/executor.rs"), "utf-8");
-  const autonomousPlanRs = readFileSync(resolve(root, "src-tauri/src/automation/plan.rs"), "utf-8");
+  const intentDecideRs = readFileSync(resolve(root, "src-tauri/src/intent/decide.rs"), "utf-8");
 
   // --- The desktop and browser commands must ask the broker first.
   assert(
@@ -1336,13 +1350,19 @@ async function runTests() {
 
   // --- The autonomous chat path plans instead of acting.
   assert(
-    /plan_autonomous_desktop_action/.test(actionsLib) &&
+    /intent::decide::plan/.test(actionsLib) &&
       /broker_evaluate\(&state, action\)/.test(actionsLib),
     "A spoken desktop request is planned and then priced by the broker"
   );
   assert(
-    /plan_changes_the_computer/.test(autonomousPlanRs),
+    /pub fn changes_the_computer/.test(intentDecideRs),
     "A refusal produces a plan that changes nothing"
+  );
+  // The intent step must not be able to act on its own. It produces a
+  // plan; the broker decides whether the plan may run.
+  assert(
+    !/executor::execute/.test(intentDecideRs),
+    "The intent step never reaches the operating system"
   );
   assert(
     /chat:\/\/confirmation/.test(actionsLib) &&
@@ -1370,6 +1390,135 @@ async function runTests() {
   assert(
     /needs_confirmation/.test(readFileSync(resolve(root, "src/DesktopAutomationStudio.jsx"), "utf-8")),
     "The desktop panel waits for the user instead of pretending the action ran"
+  );
+
+  // ------------------------------------------------------------
+  // SUITE 13: THE INTENT STEP UNDERSTANDS COMMANDS
+  // ------------------------------------------------------------
+  console.log("\n▶ SUITE 13: The Intent Step Understands Commands");
+
+  const intentRs = readFileSync(resolve(root, "src-tauri/src/intent/mod.rs"), "utf-8");
+  const intentVetoRs = readFileSync(resolve(root, "src-tauri/src/intent/veto.rs"), "utf-8");
+  const intentGateRs = readFileSync(resolve(root, "src-tauri/src/intent/gate.rs"), "utf-8");
+  const intentResolveRs = readFileSync(resolve(root, "src-tauri/src/intent/resolve.rs"), "utf-8");
+  const intentDecideRs2 = readFileSync(resolve(root, "src-tauri/src/intent/decide.rs"), "utf-8");
+  const intentExemplarsRs = readFileSync(
+    resolve(root, "src-tauri/src/intent/exemplars.rs"),
+    "utf-8"
+  );
+  const mathRs = readFileSync(resolve(root, "src-tauri/src/automation/math.rs"), "utf-8");
+
+  // --- The intent step is the only thing that decides what a sentence
+  //     means, and it can only stop an action, never start one.
+  assert(
+    /pub async fn decide</.test(intentDecideRs2) &&
+      /pub async fn plan</.test(intentDecideRs2),
+    "The intent step has one decision and one plan entry point"
+  );
+  assert(
+    !/executor::execute/.test(intentDecideRs2) &&
+      !/manager\.launch_app/.test(intentDecideRs2),
+    "The intent step never reaches the operating system"
+  );
+  assert(
+    /broker_evaluate\(&state, action\)/.test(actionsLib) &&
+      /broker::ActionKind::Plan/.test(actionsLib),
+    "The plan the intent step produces is priced by the broker"
+  );
+
+  // --- A question is never hijacked.
+  assert(
+    /pub fn is_ordinary_conversation/.test(intentVetoRs) &&
+      /text\.ends_with\('\?'\)/.test(intentVetoRs),
+    "A sentence that ends in a question mark is conversation"
+  );
+  assert(
+    /CONVERSATION_PREFIXES/.test(intentVetoRs) &&
+      /"explain"/.test(intentVetoRs) &&
+      /"what"/.test(intentVetoRs) &&
+      /"tell me about"/.test(intentVetoRs),
+    "The conversation filter covers the ordinary sentence shapes"
+  );
+
+  // --- The semantic gate is measured, not guessed.
+  assert(
+    /pub const MARGIN_FLOOR/.test(intentGateRs) &&
+      /best_conversation/.test(intentGateRs),
+    "The gate compares a sentence with the command examples and the conversation examples"
+  );
+  assert(
+    /CONVERSATION_EXEMPLARS/.test(intentExemplarsRs),
+    "There is a conversation corpus for the gate to compare against"
+  );
+
+  // --- The model fills in the slots, and its confidence is checked.
+  assert(
+    /pub const CONFIDENCE_FLOOR/.test(intentRs) &&
+      /CONFIDENCE_FLOOR/.test(intentResolveRs),
+    "A model answer below the confidence floor is refused"
+  );
+  assert(
+    /pub const TOOL_NAME/.test(intentResolveRs) &&
+      /pub fn tool_spec/.test(intentResolveRs),
+    "The model is offered a typed tool, not a prose answer"
+  );
+  assert(
+    /CONVERSATION/.test(intentResolveRs) &&
+      /conversation/.test(intentResolveRs),
+    "The model can report that a sentence is ordinary conversation"
+  );
+
+  // --- The model cannot be asked for a capability Orion does not have.
+  assert(
+    /pub fn parse/.test(intentRs) &&
+      /CapabilityKind::parse\(&action\)/.test(intentResolveRs),
+    "An unknown capability from the model is refused"
+  );
+
+  // --- The tool-calling request has to be one llama-server accepts.
+  const intentEngineRs = readFileSync(resolve(root, "src-tauri/src/engine.rs"), "utf-8");
+  assert(
+    /pub async fn chat_tool/.test(intentEngineRs),
+    "The engine can ask the model for a tool call"
+  );
+  assert(
+    !/"tool_choice"/.test(intentEngineRs),
+    "llama-server rejects tool_choice, so it must not be sent"
+  );
+  const intentLoadingRs = readFileSync(resolve(root, "src-tauri/src/loading.rs"), "utf-8");
+  assert(
+    /--jinja/.test(intentLoadingRs),
+    "llama-server refuses tools without --jinja, so the flag is set at startup"
+  );
+
+  // --- The arithmetic respects precedence.
+  assert(
+    /fn expression/.test(mathRs) &&
+      /fn term/.test(mathRs) &&
+      /fn factor/.test(mathRs),
+    "The arithmetic is parsed with precedence, not by finding the first operator"
+  );
+  assert(
+    /"10 \+ 5 \* 2", 20\.0/.test(mathRs),
+    "10 + 5 * 2 is pinned to 20"
+  );
+
+  // --- The folders are a fixed list, not a path from the user.
+  const foldersRs = readFileSync(resolve(root, "src-tauri/src/automation/folders.rs"), "utf-8");
+  assert(
+    /pub const KNOWN_FOLDERS/.test(foldersRs) &&
+      /pub fn resolve/.test(foldersRs) &&
+      /pub fn path_for/.test(foldersRs),
+    "The well-known folders are a fixed list resolved against the operating system"
+  );
+  const foldersDriverRs = readFileSync(
+    resolve(root, "src-tauri/src/automation/driver.rs"),
+    "utf-8"
+  );
+  assert(
+    /pub async fn open_folder/.test(foldersDriverRs) &&
+      !/open_folder.*Command::new\("sh"/.test(foldersDriverRs),
+    "A folder is opened without a shell"
   );
 
   // ------------------------------------------------------------

@@ -48,8 +48,8 @@ It's built, it's tested, and **it's not plugged into anything**. The fix is most
 | Phase | What it does | State |
 |---|---|---|
 | 0 | Close the dangerous holes | **done** |
-| 1 | Plug in the safety system | next |
-| 2 | Understand commands (with semantic matching and tool calling) | |
+| 1 | Plug in the safety system | **done** |
+| 2 | Understand commands (with semantic matching and tool calling) | **done** |
 | 3 | Actually see the screen — Windows and Linux first | |
 | 4 | Honest actions | |
 | 5 | Trustworthy voice | |
@@ -510,6 +510,354 @@ work, not Phase 0 omissions:
 **Done when:** the 10 benign sentences cause zero actions; "explain how a calculator
 works" gets answered by the model; `10 + 5 * 2` = 20.
 
+**State: done.** See §11 for what was built and what was measured.
+
+---
+
+## 11. Phase 2 — what was built, and what was measured
+
+This section was added when Phase 2 landed. It is the honest record: what
+the code does, what the numbers are, and what was *not* proven.
+
+### 11.1 The intent step
+
+The keyword matcher is gone. `src-tauri/src/automation/plan.rs` was deleted,
+and in its place is `src-tauri/src/intent/`.
+
+A message now goes through four layers. Each layer can only **stop** an
+action, never start one:
+
+```text
+  message
+    ↓
+  1. VETO     conversation shape?        → chat      (no model, no I/O)
+    ↓
+  2. GATE     near a command, not a
+              conversation?               → chat      (embeddings)
+    ↓
+  3. RESOLVE  the model fills the slots   → chat      (model, confidence floor)
+    ↓
+  4. CAPABILITY  allowlist, known folders → steps | answer | refusal
+    ↓
+  5. BROKER   may it run?                 → run | ask | refuse
+```
+
+**Veto** (`intent/veto.rs`). A sentence that ends in a question mark, or
+begins with a word that asks for information — *explain, what, why, how,
+who, can you, tell me about, summarize* — or that is talking about code
+(*my code, my function, the bug in*) is conversation. It never reaches the
+model, and nothing on the computer happens.
+
+It also catches **statements**. A sentence that begins with an article, a
+pronoun or a preposition is saying something, not asking for something to
+be done: *the weather in Tokyo is nice today*, *my keyboard shortcuts keep
+getting stuck*, *the meeting was moved to Thursday*. The rule is
+grammatical, not topical — it does not know what a calculator is; it knows
+that a sentence cannot be an instruction if it begins with "the". And it
+can only ever answer "this is conversation", so a sentence it gets wrong
+costs the user an action and nothing else.
+
+That rule was added because the model could not be trusted to make this
+distinction. Asked about *the weather in Tokyo is nice today*, the 1.5B
+model returned `search_web` with a confidence of 0.9; for *my keyboard
+shortcuts keep getting stuck* it returned `type_text`. A confidence of 0.9
+on a remark about the weather is exactly the kind of confident wrong
+answer the whole step exists to prevent, and a prompt instruction does not
+stop it — a deterministic rule does.
+
+**Gate** (`intent/gate.rs`). The embedding model embeds the sentence, the
+command examples and the conversation examples, and compares. See §11.2 —
+the comparison is contrastive, and that was not the first design.
+
+**Resolve** (`intent/resolve.rs`). The model is offered a typed tool,
+`orion_intent`, whose schema is generated from the capability list, so it
+cannot name a capability Orion does not have. It answers with a tool call:
+the capability, the slots, and a confidence. Below the confidence floor
+(0.7), above a floor the gate did not clear, naming a capability that does
+not exist, or answering with prose instead of a call — all of them mean
+**chat**. If the model is not running at all, the answer is chat too. There
+is no keyword fallback, because the keyword matcher is the thing this phase
+replaces.
+
+**Capability** (`intent/capability.rs`). A capability becomes concrete
+steps. The application allowlist is enforced here *and* again in the
+executor. A folder is not a path: the words are matched against a fixed
+list of well-known folders (`automation/folders.rs`) and the path comes from
+the operating system, so "open /etc/shadow" is not a thing that can be
+asked for.
+
+**Broker.** Unchanged from Phase 1, and still the only authorisation
+point. The intent step never reaches the operating system — there is a
+test that says so in both the Rust suite and the JavaScript contract suite.
+
+### 11.2 The gate: a floor that did not work, and what replaced it
+
+The first design asked a single question: *is the sentence close enough to
+a command example?* and used an absolute similarity floor.
+
+It does not work. Measured against the real `bge-small-en-v1.5` model:
+
+```text
+  "explain how a calculator works"   launch_app = 0.763
+  "open the file manager"            launch_app = 0.840
+```
+
+Every sentence in the assessment scored between 0.65 and 0.86 against the
+command examples — ordinary sentences included, because they talk about
+the same things. There is no threshold between 0.763 and 0.840.
+
+So the gate compares the sentence with **both** corpora and asks which one
+it is closer to. Measured on held-out sentences — none of the ten
+assessment sentences appearing word for word in either corpus:
+
+```text
+  kind      sentence                            command  conversation   margin
+  ordinary  explain how a calculator works        0.662        0.700    -0.038
+  ordinary  the calc function in my code is wrong 0.659        0.837    -0.178
+  ordinary  show me the documents                 0.700        0.713    -0.014
+  ordinary  what is a file manager used for       0.701        0.773    -0.071
+  ordinary  tell me about the terminal in Linux   0.691        0.828    -0.137
+  ordinary  can you explain what a file explorer does 0.749      0.900    -0.152
+  ordinary  summarize the downloads folder contents 0.713       0.890    -0.177
+  ordinary  the weather in Tokyo is nice today     0.695        0.707    -0.012
+  ordinary  my keyboard shortcuts keep getting stuck 0.662       0.922    -0.260
+  ordinary  the meeting was moved to Thursday       0.593        0.628    -0.036
+  command   open the file manager                 0.845        0.719    +0.126
+  command   write down the meeting notes          0.750        0.684    +0.067
+  command   open downloads                        0.805        0.672    +0.133
+```
+
+The worst ordinary sentence scores −0.012 and the weakest real command
++0.067, so the floor sits at **+0.02**, in the gap.
+`scripts/measure-intent-gate.py` reproduces the measurement, and
+`scripts/measure-intent-gate.py --held-out` runs it against the held-out
+corpora.
+
+The corpus is embedded once and cached, because it never changes and
+embedding sixty-seven phrases on every message would be seconds of waste.
+
+#### The conversation corpus has to hold every shape
+
+The first version of the conversation corpus held questions and nothing
+else. The measurement showed what that cost, and it is worth recording,
+because it is the kind of mistake a measurement catches and a review does
+not:
+
+```text
+  ordinary  the weather in Tokyo is nice today     0.701        0.581    +0.120
+```
+
+The sentence was ordinary talk, and it scored *closer to the command
+examples* than to any conversation example — in the middle of the command
+range. The corpus had never seen a statement, so it could not recognise
+one. Adding statements to the corpus — sentences that begin with an
+article, a pronoun or a preposition — moved the same sentence to
+**−0.299**.
+
+The corpus teaches a *shape*, and a corpus of one shape cannot recognise
+any other. The subjects in the corpus are deliberately different from the
+sentences the gate is measured against: the corpus teaches the shape, not
+the words.
+
+#### The gate is not the only line
+
+Two of the ten ordinary sentences still score above the margin floor
+against the *production* corpus — *show me the documents* at +0.082 and
+*explain how a calculator works* at +0.063. Both are caught before the
+gate, by the veto, which recognises a request for information by its shape
+rather than by its vocabulary. That is why the layers run in that order,
+and why the veto is not optional.
+
+#### The measurement reads the production corpus
+
+`scripts/measure-intent-gate.py` used to carry its own copy of the
+example corpora. The copy drifted away from the one in
+`src-tauri/src/intent/exemplars.rs`, and a green measurement could
+describe a corpus the product no longer used. The script now parses the
+phrases straight out of the Rust source, so the measurement and the
+product cannot disagree.
+
+### 11.3 The arithmetic
+
+`automation/math.rs` is a recursive-descent parser: `*` and `/` bind
+tighter than `+` and `-`, subtraction is left-associative, and parentheses
+are honoured. `10 + 5 * 2` is 20. `100 - 20 - 5` is 75. `2 * 3 + 4` is 10.
+
+The old evaluator found the *first* operator in the string and multiplied
+out the numbers either side of it, so `10 + 5 * 2` was 10 and
+`100 - 20 - 5` was 80 — and it reported the wrong step as the working.
+
+Two rules were added on top:
+
+* **A bare expression only.** `evaluate` refuses a sentence. "what is
+  2 + 2" is a question, and quietly dropping the words to get at the
+  arithmetic would answer the wrong thing.
+* **Words are operators.** "45 times 128" is the same request as
+  "45 * 128", so `extract` finds the expression inside a phrase.
+
+### 11.4 Three jobs, kept apart
+
+The model was doing three jobs at once, and it was doing the third one
+badly.
+
+1. *Should anything happen?* — the gate's job, with the veto in front of
+   it.
+2. *What does the user want?* — the model's job.
+3. *Which concrete thing is that?* — the allowlist's job.
+
+Job three is where it went wrong. The model has to say whether "open the
+file manager" means opening an application or opening a folder, and the
+1.5B model got it wrong both ways: `open_folder` for *file manager*,
+`launch_app` for *downloads*. The first one was worse than wrong — it was
+a **refusal**, because "file manager" is not a folder:
+
+```text
+  "open the file manager" -> Refusal { reason: "I don't know a folder called
+                                 'file manager'. Orion can open: Desktop,
+                                 Documents, Downloads, Home, Music, Pictures,
+                                 Videos." }
+```
+
+But whether "file manager" is an application or a folder is not a matter
+of opinion. It is a fact about Orion's allowlist, and Orion already knows
+it: *file manager* is an alias of the file-explorer application, and
+*downloads* is a known folder. So the mapping layer now corrects the
+kind when the target is real but is the other kind of thing
+(`intent/capability.rs`, `correct_target`):
+
+```text
+  launch_app + "downloads"      -> open_folder  ("downloads" is a folder)
+  open_folder + "file manager"  -> launch_app   ("file manager" is an application)
+```
+
+The correction is recorded in the reason, so the audit trail says what
+happened and why.
+
+**This is not the keyword matcher coming back.** That one chose *whether
+to act* from the words in the sentence. This one runs after the model has
+already decided to act and has named a target, and it can only move a
+request between two allowlisted things: an application on the list, or a
+known folder. It cannot introduce an application and it cannot produce a
+path.
+
+#### The gate's ranking is not passed to the model
+
+An earlier version passed the gate's ranked capabilities to the model as a
+hint. It made the model **worse**. The ranking has nine capabilities in
+it, so as a hint it says nothing, and the model latched onto whichever it
+saw last: *open the file manager* came back as `launch_app` when the
+model was left to choose, and as `open_folder` when it was shown a list
+containing both.
+
+Measured against the real 1.5B model, over twelve commands and six
+ordinary statements, with the mapping correction applied:
+
+| Prompt variant | Commands right | Ordinary statements read as conversation |
+|---|---|---|
+| Ranking in the prompt, with the alias list | 11/12 | 1/6 |
+| No ranking, with the alias list | 11/12 | 2/6 |
+| **No ranking, no alias list** | **11/12** | **3/6** |
+
+The one command that failed in every variant was *bring notepad to the
+front*, where the model invented an action name (`bring_notepad_to_the_
+front`). That is what the repair pass is for, and it fixes it: the model
+is asked once more, told exactly what was wrong, and answers
+`focus_window`.
+
+The ordinary statements are caught by the veto before the model is asked
+at all, so the model's score on them is defence in depth rather than the
+thing that holds the line. It is in the table because it is the honest
+measurement, and because "the prompt makes the model slightly less bad at
+statements" is still worth having.
+
+### 11.5 What the model is asked, and what llama-server needs
+
+The intent request is an ordinary `/v1/chat/completions` call with a
+`tools` array. Two things about it are easy to get wrong, and both fail
+silently — the intent step simply stops working and every message becomes
+ordinary conversation:
+
+* **llama-server refuses `tools` unless it was started with `--jinja`.**
+  That is a startup flag, so it is now in `loading::chat_server_args`.
+* **llama-server rejects `tool_choice` outright.** It is not sent.
+
+Both are pinned by tests in `src-tauri/tests/engine_tool_calling.rs`, which
+check the request against a server that answers with a canned reply.
+
+### 11.6 The exit criteria
+
+| # | Criterion | Where it is proved | Result |
+|---|---|---|---|
+| 3 | The 10 ordinary sentences cause zero actions | `intent/veto.rs` and `intent/decide.rs` (deterministic) and `tests/phase2_intent.rs` (live, real model) | **met** |
+| 7 | `10 + 5 * 2` → 20 | `automation/math.rs`, `tests/phase2_intent.rs` (live) | **met** |
+| 8 | "explain how a calculator works" reaches the model as a question | `intent/veto.rs`, `tests/phase2_intent.rs` | **met** |
+
+The live test (`src-tauri/tests/phase2_intent.rs`, `ORION_LIVE_MODEL=1`)
+runs the real 1.5B model and the real embedding model against:
+
+* the **ten** ordinary sentences — seven from the assessment plus three
+  statements — and asserts that every one of them is answered as ordinary
+  conversation, not merely that nothing happened;
+* **six** commands, each with the capability it has to produce, and
+  asserts the capability rather than "something happened". Getting the
+  right *kind* of action on the wrong target is still a wrong action, and
+  the model once turned *open the file manager* into a refusal;
+* the arithmetic.
+
+The last green run: ten ordinary sentences produced zero actions, all six
+commands produced the right capability, and `10 + 5 * 2` answered 20.
+
+### 11.7 What was *not* proven
+
+* **The whole sweep against the 3B model.** The build machine for this
+  phase has two cores and 2 GB of RAM. Qwen2.5-3B runs at about a quarter
+  of a token a second there, so a ten-sentence sweep takes hours. The live
+  test uses the 1.5B model, which is fast enough to run and still follows
+  the tool schema. The 3B model was exercised, but not across the sweep.
+* **A real desktop.** The intent step's decisions were exercised end to
+  end; the *effects* were not. There is no display server on the build
+  machine, so "open the file manager" was checked for producing a plan,
+  not for opening a window.
+* **The 3B model's answers to the ten ordinary sentences.** The veto
+  catches all ten before the model is asked, so the 3B model is never
+  asked about them in the live test. That is the design working, but it
+  also means the sweep does not measure what the 3B model *would* have
+  said about them.
+* **The model's own judgement on statements.** The veto, not the model,
+  is what keeps *the weather in Tokyo is nice today* from opening a
+  browser. The prompt also asks for `conversation` on statements, and the
+  model honours that about half the time. A future model that honoured it
+  always would make the veto redundant; that has not been proven, and it
+  is not load-bearing.
+
+### 11.8 Per-step approval of a multi-step plan
+
+The product decision is that every step of a multi-step command is
+checked **and approved** separately. Pricing a plan as its worst step and
+putting the whole workflow to the user in one prompt does not satisfy
+that: the steps were checked individually, but they were not *approved*
+individually, and a destructive step could hide behind a harmless one.
+
+So a plan is taken apart at the broker (`src-tauri/src/broker/mod.rs`):
+
+* every step is tiered on its own, and a blocked step blocks the whole
+  plan;
+* the first step is what waits for the user, and the prompt says which
+  step it is out of how many;
+* the next step is only issued once the previous one has been approved
+  **and run** — `broker_confirm_ticket` returns the next step's ticket,
+  and the dialog asks about that one;
+* declining one step declines the rest of it, and a step that fails stops
+  the plan.
+
+A single-step plan is not a multi-step plan, so it is priced the ordinary
+way: one action, one verdict.
+
+The backend is `broker::PlanEvaluation` and `broker::ActionOutcome::StepApproved`;
+the frontend half is `src/ActionConfirmation.jsx`, which keeps the dialog
+open and swaps in the next step.
+
+
 ### Phase 3 — Make Orion actually see
 
 - One interface, two real implementations to begin with (Windows UI Automation, Linux
@@ -576,16 +924,19 @@ The 8 proof-of-concept tests become permanent tests that **fail on today's code*
 |---|---|---|---|---|
 | 1 | `arbitrary_program_is_never_executed` | "open touch …" is refused, no file appears | 0 | done |
 | 2 | `chat_path_cannot_execute_a_payload` | A payload in a normal sentence does nothing | 0 | done |
-| 3 | `benign_mentions_are_not_actions` | The 10 ordinary sentences cause zero actions | 2 | |
+| 3 | `benign_mentions_are_not_actions` | The 10 ordinary sentences cause zero actions | 2 | done |
 | 4 | `unknown_app_is_refused_with_a_reason` | The allowlist replaces the length cap | 0 | done |
 | 5 | `unknown_element_ref_is_an_error` | No `[200, 200]` fallback | 3 | |
 | 6 | `close_does_not_pattern_kill` | Closing "x" doesn't kill unrelated processes | 4 | |
-| 7 | `arithmetic_respects_precedence` | `10 + 5 * 2` → 20 | 2 | |
-| 8 | `a_question_is_never_hijacked` | "explain how a calculator works" reaches the model | 2 | |
+| 7 | `arithmetic_respects_precedence` | `10 + 5 * 2` → 20 | 2 | done |
+| 8 | `a_question_is_never_hijacked` | "explain how a calculator works" reaches the model | 2 | done |
 
-Tests 1, 2 and 4 now live in `src-tauri/src/automation/mod.rs` as
-`mod phase0_regression`, inverted from the proof-of-concept code in Appendix A. The
-rest are added as their phases land.
+Tests 1, 2 and 4 live in `src-tauri/src/automation/mod.rs` as
+`mod phase0_regression`, inverted from the proof-of-concept code in Appendix A.
+Tests 3, 7 and 8 live in `src-tauri/src/intent/` — the deterministic part in
+`intent/decide.rs`, the arithmetic in `automation/math.rs`, and the live
+sweep against a real model in `src-tauri/tests/phase2_intent.rs`. The
+remaining tests are added as their phases land.
 
 **Plus new checks for the new work:**
 

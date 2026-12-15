@@ -43,9 +43,9 @@
 | **Target hardware** | 8.0 GB physical RAM, 5.72 GB usable after iGPU reservation |
 | **Hard ceiling** | ≤ 2.0 GiB resident model RAM; ≤ 3B quantized (Q4_K_M); one model in RAM at a time |
 | **Milestones** | M0–M10 complete, M9 and M10 deployed and certified |
-| **Rust tests** | **640 passed / 0 failed** (`cargo test --all`) |
-| **JS assertions** | **147 passed / 0 failed** (`node scripts/test-suite.mjs`) |
-| **Lint** | 0 warnings, 0 errors (oxlint, 20 files) |
+| **Rust tests** | **778 passed / 0 failed** (`cargo test --all`; the live intent test is skipped unless `ORION_LIVE_MODEL=1`) |
+| **JS assertions** | **343 passed / 0 failed** (`node scripts/test-suite.mjs`) |
+| **Lint** | 0 warnings, 0 errors (oxlint, 21 files) |
 | **Build** | Vite production bundle clean; Rust release binary builds (21 MB) |
 | **Dependency audit** | `cargo audit` exits 0 — no known vulnerabilities in any dependency |
 | **Action opt-in** | actions are off until the user accepts the warning screen | **PASSED** | `cargo test --lib actions::` — 6 tests |
@@ -2756,9 +2756,9 @@ complete register, the evidence and the staged plan; what follows is the
 ledger view. Every entry marked **proved** was reproduced by an executable
 proof-of-concept against the unmodified tree.
 
-**Phase 0 of that plan is complete** (`e777060` and the commit that follows it).
-Six findings are closed; the rest are Phase 1–6 work. The closed items are
-marked below with **closed**.
+**Phase 0 of that plan is complete** (`e777060` and the commit that follows it),
+**Phase 1 is complete** (`24706fe`), and **Phase 2 is complete**. The closed
+items are marked below with **closed**.
 
 **Closed in Phase 0**
 
@@ -2828,6 +2828,55 @@ marked below with **closed**.
   capability is evaluated with a `Directive`, so the domain firewall and the
   path containment both apply.
 
+**Closed in Phase 2**
+
+- ~~**The detector has no intent model.**~~ **Closed.** The keyword
+  matcher is deleted. `src-tauri/src/automation/plan.rs` is gone and
+  `src-tauri/src/intent/` replaces it. A message goes through four layers
+  that can only *stop* an action: a conversation-shape veto, a semantic
+  gate, the model filling in the slots, and the application allowlist. The
+  intent step produces a plan; only the broker may authorise it and only
+  `executor.rs` may run it.
+- ~~**Questions are hijacked.**~~ **Closed.** "Explain how a calculator
+  works" is recognised as a question before it reaches the model, so the
+  model is asked the question and the question is answered. The ten
+  ordinary sentences from the proof-of-concept corpus cause zero actions —
+  proved deterministically in `intent/decide.rs` and end to end against a
+  real model in `src-tauri/tests/phase2_intent.rs`.
+- ~~**The model reads a statement as a request.**~~ **Closed.** The 1.5B
+  model answered "the weather in Tokyo is nice today" with `search_web` at
+  a confidence of 0.9, and "my keyboard shortcuts keep getting stuck"
+  with `type_text`. The conversation veto now recognises a *statement* —
+  a sentence beginning with an article, a pronoun or a preposition — by its
+  shape rather than its vocabulary, so it never reaches the model at all.
+  The rule can only answer "this is conversation", so a sentence it gets
+  wrong costs an action and nothing else.
+- ~~**The model is asked to guess what kind of thing a target is.**~~
+  **Closed.** The model named the target; the allowlist decided what kind
+  of thing it is. "open the file manager" came back as `open_folder` and
+  was therefore a refusal, and "open downloads" came back as
+  `launch_app`. `intent/capability.rs` (`correct_target`) corrects the
+  kind when the target is real but is the other kind of thing, and records
+  why.
+- ~~**Argument extraction is positional.**~~ **Closed.** The model fills
+  the slots: which application, which folder, what text, what to search
+  for. The target is resolved against the application allowlist, and a
+  folder is chosen from a fixed list of well-known folders — the path
+  comes from the operating system, so "open /etc/shadow" is not a thing
+  that can be asked for.
+- ~~**There is no confidence floor.**~~ **Closed.** The model reports a
+  confidence with every answer. Below 0.7 the answer is refused and the
+  message is treated as ordinary conversation. So is an answer that names
+  a capability Orion does not have, or that arrives as prose instead of a
+  structured call — and so is everything at all when the model is not
+  running. There is no keyword fallback.
+- ~~**The arithmetic is wrong.**~~ **Closed.** `automation/math.rs` is a
+  recursive-descent parser: `*` and `/` bind tighter than `+` and `-`,
+  subtraction is left-associative, and parentheses are honoured.
+  `10 + 5 * 2` is 20, `100 - 20 - 5` is 75, `2 * 3 + 4` is 10. The old
+  evaluator found the first operator in the string and reported the wrong
+  step as the working.
+
 **Voice understanding**
 
 - **The VAD is the wake word.** `Listener::push_block` moves `Waiting →
@@ -2846,20 +2895,22 @@ marked below with **closed**.
 
 **Intent and planning**
 
-- **The detector has no intent model.** Eight branches of substring matching
-  stand in for intent recognition.
-- **Questions are hijacked.** Branch 1 requires no verb, so "explain how a
-  calculator works" opens Calculator and answers *"I have opened Calculator on
-  your screen ready for your calculations."* The model never sees the
-  question. Six of ten benign sentences in the POC corpus fire. *(POC-3,
-  POC-8)*
-- **The only guard on the generic branch is a 35-character cap** — not an
-  allowlist.
-- **Argument extraction is positional**, searching for the literal markers
+- ~~**The detector has no intent model.**~~ **Closed in Phase 2.** Eight
+  branches of substring matching stood in for intent recognition. There is
+  a real intent step now; see "Closed in Phase 2" above.
+- ~~**Questions are hijacked.**~~ **Closed in Phase 2.** Branch 1 required
+  no verb, so "explain how a calculator works" opened Calculator and
+  answered *"I have opened Calculator on your screen ready for your
+  calculations."* The model never saw the question. Six of ten benign
+  sentences in the POC corpus fired. *(POC-3, POC-8)* **Zero now.**
+- ~~**The only guard on the generic branch is a 35-character cap** — not an
+  allowlist.~~ **Closed in Phase 0** (allowlist) and **Phase 2** (the
+  intent step).
+- ~~**Argument extraction is positional**, searching for the literal markers
   `write down`/`write`/`paste`/`type`, so "write down the notes and then
   close it" types the whole tail.
-- **The arithmetic evaluator ignores operator precedence.** "10 + 5 * 2" is
-  answered as 10. *(POC-7)*
+- ~~**The arithmetic evaluator ignores operator precedence.** "10 + 5 * 2"
+  is answered as 10.~~ *(POC-7)* **Closed in Phase 2.**
 - **No plan execution.** `execute_action_plan` exists but its only producer is
   a hand-assembled frontend form; there are no preconditions, no verification
   and no recovery.

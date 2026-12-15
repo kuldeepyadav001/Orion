@@ -8,8 +8,8 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use super::domain::{Directive, Domain};
-use super::tier::{ActionKind, CapabilityTier};
-use super::{CapabilityBroker, EvaluationResult};
+use super::tier::{ActionKind, CapabilityStep, CapabilityTier, DesktopActionStep};
+use super::{CapabilityBroker, EvaluationResult, PlanEvaluation};
 use crate::db::Db;
 
 fn setup_test_broker() -> (CapabilityBroker, tempfile_guard::TempDir) {
@@ -256,17 +256,15 @@ async fn desktop_capabilities_use_the_corrected_tiers() {
 
 #[tokio::test]
 async fn a_plan_is_as_dangerous_as_its_worst_step() {
-    use super::tier::DesktopActionStep;
-
     // A plan whose steps are all harmless is harmless.
-    let harmless = ActionKind::DesktopPlan {
+    let harmless = ActionKind::Plan {
         steps: vec![
-            DesktopActionStep::Launch {
+            super::tier::CapabilityStep::Desktop(DesktopActionStep::Launch {
                 app: "notepad".into(),
-            },
-            DesktopActionStep::Focus {
+            }),
+            super::tier::CapabilityStep::Desktop(DesktopActionStep::Focus {
                 target: "Notepad".into(),
-            },
+            }),
         ],
     };
     assert_eq!(harmless.default_tier(), CapabilityTier::T1Reversible);
@@ -274,20 +272,20 @@ async fn a_plan_is_as_dangerous_as_its_worst_step() {
     // A plan that closes a window is destructive, even though three of its
     // four steps are harmless. A destructive step must not be able to hide
     // behind a harmless one.
-    let mixed = ActionKind::DesktopPlan {
+    let mixed = ActionKind::Plan {
         steps: vec![
-            DesktopActionStep::Launch {
+            super::tier::CapabilityStep::Desktop(DesktopActionStep::Launch {
                 app: "notepad".into(),
-            },
-            DesktopActionStep::Type {
+            }),
+            super::tier::CapabilityStep::Desktop(DesktopActionStep::Type {
                 text: "hello".into(),
-            },
-            DesktopActionStep::Focus {
+            }),
+            super::tier::CapabilityStep::Desktop(DesktopActionStep::Focus {
                 target: "Notepad".into(),
-            },
-            DesktopActionStep::Close {
+            }),
+            super::tier::CapabilityStep::Desktop(DesktopActionStep::Close {
                 target: "Notepad".into(),
-            },
+            }),
         ],
     };
     assert_eq!(mixed.default_tier(), CapabilityTier::T2Destructive);
@@ -296,6 +294,10 @@ async fn a_plan_is_as_dangerous_as_its_worst_step() {
     // they are agreeing to.
     let prompt = mixed.confirmation_prompt();
     assert!(prompt.contains("open notepad"), "prompt was: {prompt}");
+    assert!(
+        prompt.contains("Allow this workflow?"),
+        "prompt was: {prompt}"
+    );
     assert!(prompt.contains("type 'hello'"), "prompt was: {prompt}");
     assert!(prompt.contains("close 'Notepad'"), "prompt was: {prompt}");
 }
@@ -530,4 +532,110 @@ async fn an_allowed_action_is_recorded_without_a_ticket() {
         audits.iter().any(|a| a.reason.contains("read the desktop")),
         "the outcome must be in the audit trail: {audits:?}"
     );
+}
+
+/// A multi-step plan is not approved in one go.
+///
+/// The product decision is that every step of a multi-step command is
+/// checked and approved separately. So a plan issues one ticket for its
+/// first step, and the next step is only issued once the first has been
+/// approved and run.
+#[tokio::test]
+async fn a_multi_step_plan_is_approved_one_step_at_a_time() {
+    let (broker, _guard) = setup_test_broker();
+    let user = Directive::from_user("write down the meeting notes");
+
+    let steps = vec![
+        CapabilityStep::Desktop(DesktopActionStep::Launch {
+            app: "notepad".into(),
+        }),
+        CapabilityStep::Desktop(DesktopActionStep::Type {
+            text: "the meeting notes".into(),
+        }),
+    ];
+
+    let (ticket_id, step_index, step_count) =
+        match broker.evaluate_plan(&user, steps.clone()).await.unwrap() {
+            PlanEvaluation::RequiresApproval {
+                ticket_id,
+                step_index,
+                step_count,
+                ..
+            } => (ticket_id, step_index, step_count),
+            other => panic!("expected a step to wait for approval, got: {other:?}"),
+        };
+
+    assert_eq!(step_index, 0, "the first step waits for the user");
+    assert_eq!(step_count, 2, "the plan has two steps");
+
+    // The first step is claimed and run.
+    let action = broker.claim_ticket(&ticket_id).await.unwrap();
+    let first = action.target_summary();
+    assert!(
+        first.contains("notepad"),
+        "the first step should be the launch: {first}"
+    );
+
+    // The next step is now what waits for the user.
+    let (next_ticket, _tier, _prompt) = broker
+        .next_plan_step(&ticket_id)
+        .await
+        .unwrap()
+        .expect("the second step must be issued");
+    let action = broker.claim_ticket(&next_ticket).await.unwrap();
+    let second = action.target_summary();
+    assert!(
+        second.contains("the meeting notes"),
+        "the second step should be the typing: {second}"
+    );
+
+    // And there is nothing after it.
+    assert!(
+        broker.next_plan_step(&next_ticket).await.unwrap().is_none(),
+        "the plan must end after its last step"
+    );
+}
+
+/// Declining one step of a plan declines the rest of it.
+#[tokio::test]
+async fn declining_a_step_of_a_plan_stops_the_plan() {
+    let (broker, _guard) = setup_test_broker();
+    let user = Directive::from_user("write down the meeting notes");
+
+    let steps = vec![
+        CapabilityStep::Desktop(DesktopActionStep::Launch {
+            app: "notepad".into(),
+        }),
+        CapabilityStep::Desktop(DesktopActionStep::Type {
+            text: "the meeting notes".into(),
+        }),
+    ];
+
+    let ticket_id = match broker.evaluate_plan(&user, steps).await.unwrap() {
+        PlanEvaluation::RequiresApproval { ticket_id, .. } => ticket_id,
+        other => panic!("expected a step to wait for approval, got: {other:?}"),
+    };
+
+    broker.reject_ticket(&ticket_id).await.unwrap();
+
+    assert!(
+        broker.next_plan_step(&ticket_id).await.unwrap().is_none(),
+        "a declined plan must not issue another step"
+    );
+}
+
+/// A one-step plan is one action, and is priced the ordinary way.
+#[tokio::test]
+async fn a_single_step_plan_is_priced_as_one_action() {
+    let (broker, _guard) = setup_test_broker();
+    let user = Directive::from_user("open the file manager");
+
+    let steps = vec![CapabilityStep::Desktop(DesktopActionStep::Launch {
+        app: "explorer".into(),
+    })];
+
+    match broker.evaluate_plan(&user, steps).await.unwrap() {
+        PlanEvaluation::Allowed { .. } => {}
+        other => panic!("a T1 step needs no approval, got: {other:?}"),
+    }
 }

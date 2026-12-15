@@ -23,7 +23,8 @@
 pub mod apps;
 pub mod ax;
 pub mod driver;
-pub mod plan;
+pub mod folders;
+pub mod math;
 
 /// The step vocabulary of a desktop workflow.
 ///
@@ -32,7 +33,6 @@ pub mod plan;
 /// existing path `automation::DesktopActionStep` keeps working and the
 /// frontend contract is unchanged.
 pub use crate::broker::tier::DesktopActionStep;
-pub use plan::{plan_autonomous_desktop_action, plan_changes_the_computer, AutonomousDesktopPlan};
 
 use self::ax::OsSnapshot;
 use self::driver::OsDriver;
@@ -81,6 +81,11 @@ impl OsAutomationManager {
     /// Closes a specific window or application.
     pub async fn close_window(&self, target: &str) -> Result<String> {
         self.driver.close_window(target).await
+    }
+
+    /// Opens a folder in the file manager.
+    pub async fn open_folder(&self, path: &std::path::Path) -> Result<String> {
+        self.driver.open_folder(path).await
     }
 
     /// Clicks on an OS accessibility element or desktop coordinates.
@@ -132,64 +137,6 @@ impl OsAutomationManager {
     // that runs can drift away from the action that was authorised, which
     // is exactly the defect Phase 1 closed. A plan is now a capability, the
     // broker prices it, and the executor runs it.
-}
-
-/// Evaluates basic arithmetic expressions like "45 * 128" or "100 + 25".
-pub fn evaluate_simple_math(text: &str) -> Option<(f64, String, String)> {
-    let clean = text
-        .replace(['x', 'X'], "*")
-        .replace('÷', "/")
-        .replace(',', "");
-
-    for op in ['*', '+', '-', '/', '%'] {
-        if let Some(pos) = clean.find(op) {
-            let left = clean[..pos].trim();
-            let right = clean[pos + 1..].trim();
-
-            let left_num_str: String = left
-                .chars()
-                .rev()
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-
-            let right_num_str: String = right
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .collect();
-
-            if let (Ok(n1), Ok(n2)) = (left_num_str.parse::<f64>(), right_num_str.parse::<f64>()) {
-                let res = match op {
-                    '+' => n1 + n2,
-                    '-' => n1 - n2,
-                    '*' => n1 * n2,
-                    '/' if n2 != 0.0 => n1 / n2,
-                    '%' => n1 % n2,
-                    _ => continue,
-                };
-                let res_str = if res.fract() == 0.0 {
-                    format!("{}", res as i64)
-                } else {
-                    format!("{:.2}", res)
-                };
-                let n1_str = if n1.fract() == 0.0 {
-                    format!("{}", n1 as i64)
-                } else {
-                    format!("{n1}")
-                };
-                let n2_str = if n2.fract() == 0.0 {
-                    format!("{}", n2 as i64)
-                } else {
-                    format!("{n2}")
-                };
-                let formula = format!("{n1_str} {op} {n2_str} = {res_str}");
-                return Some((res, formula, res_str));
-            }
-        }
-    }
-    None
 }
 
 /// True when `needle` appears in `haystack` as a whole word, ignoring ASCII case.
@@ -288,7 +235,7 @@ mod tests {
 
     #[test]
     fn arithmetic_is_evaluated_exactly() {
-        let (value, formula, result) = evaluate_simple_math("45 * 128").unwrap();
+        let (value, formula, result) = math::evaluate("45 * 128").unwrap();
         assert_eq!(value, 5760.0);
         assert_eq!(formula, "45 * 128 = 5760");
         assert_eq!(result, "5760");
@@ -297,7 +244,7 @@ mod tests {
     #[test]
     fn division_by_zero_is_not_answered() {
         // Returning a wrong number is worse than returning none.
-        assert!(evaluate_simple_math("10 / 0").is_none());
+        assert!(math::evaluate("10 / 0").is_none());
     }
 }
 
@@ -341,28 +288,34 @@ mod phase0_regression {
     /// Inverse of proof-of-concept 2: the ordinary chat path must not run an
     /// arbitrary program either.
     ///
-    /// The chat path now only *plans*. The plan is what gets checked, and a
-    /// refused request produces a plan with no steps at all — so there is
-    /// nothing for the broker to authorise and nothing for the executor to
-    /// run.
+    /// The chat path now goes through the intent step, and the intent step
+    /// resolves the request against the application allowlist before it
+    /// produces anything the broker could authorise.
     #[test]
     fn the_chat_path_cannot_execute_a_payload() {
+        use crate::intent::capability::{resolve, Resolved};
+        use crate::intent::{Capability, CapabilityKind};
+
         let marker = tmp_marker("chat-payload");
         let _ = std::fs::remove_file(&marker);
 
-        let plan = plan_autonomous_desktop_action(&format!("open touch {}", marker.display()))
-            .expect("the request should still be handled");
+        let resolved = resolve(&Capability {
+            kind: CapabilityKind::LaunchApp,
+            target: Some(format!("touch {}", marker.display())),
+            text: None,
+            confidence: 0.9,
+            reason: String::new(),
+        });
 
-        assert!(
-            !plan_changes_the_computer(&plan),
-            "the request was planned for execution: {:?}",
-            plan.steps
-        );
-        assert!(
-            plan.success_answer.contains("allowlist"),
-            "the refusal should say why: {}",
-            plan.success_answer
-        );
+        match resolved {
+            Resolved::Refusal(reason) => {
+                assert!(
+                    reason.contains("allowlist"),
+                    "the refusal should say why: {reason}"
+                );
+            }
+            other => panic!("a payload must be refused, got {other:?}"),
+        }
         assert!(
             !marker.exists(),
             "the payload executed through the chat path"
@@ -374,74 +327,122 @@ mod phase0_regression {
     /// a short, real program name that is not an application is still refused.
     #[test]
     fn a_short_program_name_is_still_refused() {
-        let marker = tmp_marker("short-payload");
-        let _ = std::fs::remove_file(&marker);
+        use crate::intent::capability::{resolve, Resolved};
+        use crate::intent::{Capability, CapabilityKind};
 
-        let plan =
-            plan_autonomous_desktop_action("open touch").expect("the request should be handled");
+        let resolved = resolve(&Capability {
+            kind: CapabilityKind::LaunchApp,
+            target: Some("touch".to_string()),
+            text: None,
+            confidence: 0.9,
+            reason: String::new(),
+        });
 
-        assert!(
-            !plan_changes_the_computer(&plan),
-            "a program name was planned for execution"
-        );
-        assert!(plan.success_answer.contains("allowlist"));
-        let _ = std::fs::remove_file(&marker);
+        match resolved {
+            Resolved::Refusal(reason) => {
+                assert!(reason.contains("allowlist"), "the reason was: {reason}")
+            }
+            other => panic!("a program name must be refused, got {other:?}"),
+        }
     }
 
     /// A refusal must say what *is* allowed, or the user just tries again.
     #[test]
     fn a_refusal_names_what_is_available() {
-        let plan =
-            plan_autonomous_desktop_action("open curl").expect("the request should be handled");
-        assert!(!plan_changes_the_computer(&plan));
-        assert!(plan.success_answer.contains("curl"), "names the request");
-        assert!(
-            plan.success_answer.contains("Notepad"),
-            "lists what is allowed: {}",
-            plan.success_answer
-        );
-        assert!(
-            plan.success_answer.contains("Calculator"),
-            "lists what is allowed: {}",
-            plan.success_answer
-        );
+        use crate::intent::capability::{resolve, Resolved};
+        use crate::intent::{Capability, CapabilityKind};
+
+        let resolved = resolve(&Capability {
+            kind: CapabilityKind::LaunchApp,
+            target: Some("curl".to_string()),
+            text: None,
+            confidence: 0.9,
+            reason: String::new(),
+        });
+
+        match resolved {
+            Resolved::Refusal(reason) => {
+                assert!(reason.contains("curl"), "names the request: {reason}");
+                assert!(
+                    reason.contains("Notepad"),
+                    "lists what is allowed: {reason}"
+                );
+                assert!(
+                    reason.contains("Calculator"),
+                    "lists what is allowed: {reason}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
-    /// A web address is not an application and must not be launched.
+    /// A web address is not an application, so "open https://example.com"
+    /// is a browse request and not a launch request.
     #[test]
-    fn a_web_address_is_refused() {
-        let plan = plan_autonomous_desktop_action("open https://example.com")
-            .expect("the request should be handled");
-        assert!(!plan_changes_the_computer(&plan));
-        assert!(
-            plan.success_answer.to_lowercase().contains("web address"),
-            "the refusal should explain: {}",
-            plan.success_answer
-        );
+    fn a_web_address_is_a_browse_request() {
+        use crate::intent::capability::{resolve, Resolved};
+        use crate::intent::{Capability, CapabilityKind};
+
+        let resolved = resolve(&Capability {
+            kind: CapabilityKind::BrowseUrl,
+            target: Some("https://example.com".to_string()),
+            text: None,
+            confidence: 0.9,
+            reason: String::new(),
+        });
+
+        match resolved {
+            Resolved::Steps(steps) => {
+                assert_eq!(steps.len(), 1);
+                assert_eq!(
+                    steps[0],
+                    crate::broker::tier::CapabilityStep::BrowserNavigate {
+                        url: "https://example.com".to_string()
+                    }
+                );
+            }
+            other => panic!("expected a navigation, got {other:?}"),
+        }
     }
 
-    /// A spoken request that changes the computer produces a plan, and the
-    /// plan is priced by the broker. "Open Calculator" only launches and
-    /// focuses, so it is reversible; typing the answer into it makes it
-    /// destructive, so it needs the user's permission.
+    /// Opening an application only launches and focuses, so it is
+    /// reversible; typing into it makes it destructive, so it needs the
+    /// user's permission.
     #[test]
-    fn a_spoken_desktop_request_becomes_a_priced_plan() {
+    fn a_launch_alone_is_reversible_but_typing_is_not() {
         use crate::broker::tier::{ActionKind, CapabilityTier};
+        use crate::intent::capability::{resolve, Resolved};
+        use crate::intent::{Capability, CapabilityKind};
 
-        let open_only = plan_autonomous_desktop_action("open calculator")
-            .expect("the request should be handled");
-        assert!(plan_changes_the_computer(&open_only));
-        let action = ActionKind::DesktopPlan {
-            steps: open_only.steps.clone(),
+        let open_only = resolve(&Capability {
+            kind: CapabilityKind::LaunchApp,
+            target: Some("calculator".to_string()),
+            text: None,
+            confidence: 0.9,
+            reason: String::new(),
+        });
+        let Resolved::Steps(steps) = open_only else {
+            panic!("a launch must resolve to steps");
         };
-        assert_eq!(action.default_tier(), CapabilityTier::T1Reversible);
+        assert_eq!(
+            ActionKind::Plan { steps }.default_tier(),
+            CapabilityTier::T1Reversible
+        );
 
-        let with_typing = plan_autonomous_desktop_action("open calculator and calculate 45 * 128")
-            .expect("the request should be handled");
-        let action = ActionKind::DesktopPlan {
-            steps: with_typing.steps.clone(),
+        let with_typing = resolve(&Capability {
+            kind: CapabilityKind::TypeText,
+            target: None,
+            text: Some("45 * 128".to_string()),
+            confidence: 0.9,
+            reason: String::new(),
+        });
+        let Resolved::Steps(steps) = with_typing else {
+            panic!("typing must resolve to steps");
         };
-        assert_eq!(action.default_tier(), CapabilityTier::T2Destructive);
+        assert_eq!(
+            ActionKind::Plan { steps }.default_tier(),
+            CapabilityTier::T2Destructive
+        );
     }
 
     /// Closing a window is destructive, so it must need the user's
@@ -449,14 +450,23 @@ mod phase0_regression {
     #[test]
     fn closing_a_window_is_destructive() {
         use crate::broker::tier::{ActionKind, CapabilityTier};
+        use crate::intent::capability::{resolve, Resolved};
+        use crate::intent::{Capability, CapabilityKind};
 
-        let plan =
-            plan_autonomous_desktop_action("close notepad").expect("the request should be handled");
-        assert!(plan_changes_the_computer(&plan));
-        let action = ActionKind::DesktopPlan {
-            steps: plan.steps.clone(),
+        let resolved = resolve(&Capability {
+            kind: CapabilityKind::CloseWindow,
+            target: Some("notepad".to_string()),
+            text: None,
+            confidence: 0.9,
+            reason: String::new(),
+        });
+        let Resolved::Steps(steps) = resolved else {
+            panic!("closing must resolve to steps");
         };
-        assert_eq!(action.default_tier(), CapabilityTier::T2Destructive);
+        assert_eq!(
+            ActionKind::Plan { steps }.default_tier(),
+            CapabilityTier::T2Destructive
+        );
     }
 
     /// An allowlisted application still resolves and is still allowed.

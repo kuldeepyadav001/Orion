@@ -20,7 +20,7 @@
 //! Every path to the operating system, and every path to the network,
 //! goes through [`execute`]. Nothing else in the tree is allowed to act.
 
-use crate::automation::{apps, OsAutomationManager};
+use crate::automation::{apps, folders, OsAutomationManager};
 use crate::broker::tier::ActionKind;
 use crate::browser::BrowserManager;
 use crate::error::{OrionError, Result};
@@ -41,7 +41,7 @@ pub async fn execute(
         // authorised as a whole: its tier is the highest tier among its
         // steps, and its confirmation prompt names every one of them, so a
         // destructive step cannot hide behind a harmless one.
-        ActionKind::DesktopPlan { steps } => {
+        ActionKind::Plan { steps } => {
             let mut results = Vec::new();
             for step in steps {
                 let step_action = step.to_action_kind();
@@ -90,6 +90,25 @@ async fn execute_single(
 
         ActionKind::DesktopCloseWindow { target } => manager.close_window(target).await,
 
+        ActionKind::DesktopOpenFolder { path } => {
+            // The path came from the well-known folder list, never from the
+            // user's words, but it is checked again here so that no route
+            // into the executor can open an arbitrary directory.
+            //
+            // "Is a directory" is not enough. The directory has to be *one
+            // of the known folders*, re-resolved from the operating system
+            // here. Anything else — including a path that merely happens
+            // to exist — is refused.
+            let path = std::path::PathBuf::from(path);
+            if !folders::is_known_folder_path(&path) {
+                return Err(OrionError::Security(format!(
+                    "'{}' is not a folder Orion can open.",
+                    path.display()
+                )));
+            }
+            manager.open_folder(&path).await
+        }
+
         ActionKind::DesktopClick {
             element_ref,
             x,
@@ -124,8 +143,8 @@ async fn execute_single(
             Ok("Closed the browser session".to_string())
         }
 
-        ActionKind::DesktopPlan { .. } => Err(OrionError::Security(
-            "a nested desktop plan is not a capability".to_string(),
+        ActionKind::Plan { .. } => Err(OrionError::Security(
+            "a nested plan is not a capability".to_string(),
         )),
 
         other => Err(OrionError::Security(format!(
@@ -138,7 +157,7 @@ async fn execute_single(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::broker::tier::DesktopActionStep;
+    use crate::broker::tier::{CapabilityStep, DesktopActionStep};
 
     fn managers() -> (OsAutomationManager, BrowserManager) {
         (OsAutomationManager::new(), BrowserManager::new())
@@ -168,10 +187,10 @@ mod tests {
     #[tokio::test]
     async fn a_plan_runs_its_steps_in_order() {
         let (manager, browser) = managers();
-        let action = ActionKind::DesktopPlan {
+        let action = ActionKind::Plan {
             steps: vec![
-                DesktopActionStep::Wait { ms: 1 },
-                DesktopActionStep::Wait { ms: 1 },
+                CapabilityStep::Desktop(DesktopActionStep::Wait { ms: 1 }),
+                CapabilityStep::Desktop(DesktopActionStep::Wait { ms: 1 }),
             ],
         };
         let result = execute(&manager, &browser, &action).await.unwrap();
@@ -183,16 +202,39 @@ mod tests {
     #[tokio::test]
     async fn a_plan_stops_at_a_refused_step() {
         let (manager, browser) = managers();
-        let action = ActionKind::DesktopPlan {
+        let action = ActionKind::Plan {
             steps: vec![
-                DesktopActionStep::Wait { ms: 1 },
-                DesktopActionStep::Launch {
+                CapabilityStep::Desktop(DesktopActionStep::Wait { ms: 1 }),
+                CapabilityStep::Desktop(DesktopActionStep::Launch {
                     app: "definitely-not-an-app".into(),
-                },
+                }),
             ],
         };
         let result = execute(&manager, &browser, &action).await;
         assert!(result.is_err(), "the plan should have failed");
+    }
+
+    /// The executor refuses a folder that is not one of the known ones,
+    /// even when the directory exists. The check is against the list, not
+    /// against the file system.
+    #[tokio::test]
+    async fn the_executor_refuses_a_folder_outside_the_known_list() {
+        let (manager, browser) = managers();
+        let elsewhere = std::env::temp_dir().join("orion-not-a-known-folder");
+        std::fs::create_dir_all(&elsewhere).expect("a temp directory");
+
+        let action = ActionKind::DesktopOpenFolder {
+            path: elsewhere.to_string_lossy().to_string(),
+        };
+        let err = execute(&manager, &browser, &action)
+            .await
+            .expect_err("an arbitrary directory must be refused");
+        assert!(
+            err.to_string().contains("not a folder Orion can open"),
+            "the refusal should explain itself: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&elsewhere);
     }
 
     /// A capability that is not something the executor can run is refused

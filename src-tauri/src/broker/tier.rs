@@ -128,18 +128,68 @@ pub enum ActionKind {
     /// This variant did not exist before Phase 1, so the capability could not
     /// be tiered at all.
     DesktopCloseWindow { target: String },
+    /// Open a folder in the file manager.
+    ///
+    /// Opening a folder changes nothing and can be undone by closing the
+    /// window, so it is a reversible capability rather than a destructive
+    /// one. The path is resolved from a fixed list of well-known folders
+    /// before it reaches here — a path the user typed is never passed
+    /// through.
+    DesktopOpenFolder { path: String },
     /// Wait before the next step of a workflow (M9).
     ///
     /// A wait has no effect on the machine, so it is the lowest tier. It
     /// exists in the vocabulary because a plan containing it must still be
     /// describable.
     DesktopWait { ms: u64 },
-    /// A multi-step desktop workflow (M9).
+    /// A multi-step workflow (M9).
     ///
     /// A plan is only as safe as its least safe step, so its tier is the
     /// highest tier among its steps. The confirmation prompt lists every
     /// step, so a destructive step cannot hide behind a harmless one.
-    DesktopPlan { steps: Vec<DesktopActionStep> },
+    Plan { steps: Vec<CapabilityStep> },
+}
+
+/// One step of a capability.
+///
+/// A capability can act on the desktop or in the browser, so the step
+/// vocabulary has to cover both. Phase 1 had desktop steps only, which
+/// meant a request like "open the browser and search for X" could not be
+/// expressed as one plan — the launch and the navigation were two
+/// unrelated things with no shared authorisation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityStep {
+    /// Something on the desktop.
+    Desktop(DesktopActionStep),
+    /// Open a URL in the sandboxed browser.
+    BrowserNavigate { url: String },
+    /// Read the page the browser is showing.
+    BrowserSnapshot,
+    /// Close the browser session.
+    BrowserClose,
+}
+
+impl CapabilityStep {
+    /// The capability this step exercises.
+    pub fn to_action_kind(&self) -> ActionKind {
+        match self {
+            Self::Desktop(step) => step.to_action_kind(),
+            Self::BrowserNavigate { url } => ActionKind::BrowserNavigate { url: url.clone() },
+            Self::BrowserSnapshot => ActionKind::BrowserSnapshot,
+            Self::BrowserClose => ActionKind::BrowserClose,
+        }
+    }
+
+    /// A one-line description for a confirmation prompt.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Desktop(step) => step.describe(),
+            Self::BrowserNavigate { url } => format!("open '{url}' in the browser"),
+            Self::BrowserSnapshot => "read the current browser page".to_string(),
+            Self::BrowserClose => "close the browser session".to_string(),
+        }
+    }
 }
 
 /// One step of a desktop workflow.
@@ -169,6 +219,8 @@ pub enum DesktopActionStep {
     Wait { ms: u64 },
     /// Close a window.
     Close { target: String },
+    /// Open a folder in the file manager.
+    OpenFolder { path: String },
 }
 
 impl DesktopActionStep {
@@ -196,6 +248,7 @@ impl DesktopActionStep {
             Self::Close { target } => ActionKind::DesktopCloseWindow {
                 target: target.clone(),
             },
+            Self::OpenFolder { path } => ActionKind::DesktopOpenFolder { path: path.clone() },
         }
     }
 
@@ -217,6 +270,7 @@ impl DesktopActionStep {
             }
             Self::Wait { ms } => format!("wait {ms}ms"),
             Self::Close { target } => format!("close '{target}'"),
+            Self::OpenFolder { path } => format!("open the folder '{path}'"),
         }
     }
 }
@@ -275,8 +329,9 @@ impl ActionKind {
             Self::DesktopHotkey { keys } => format!("hotkey: {}", keys.join("+")),
             Self::DesktopFocusWindow { target } => format!("focus: {target}"),
             Self::DesktopCloseWindow { target } => format!("close: {target}"),
+            Self::DesktopOpenFolder { path } => format!("folder: {path}"),
             Self::DesktopWait { ms } => format!("wait: {ms}ms"),
-            Self::DesktopPlan { steps } => {
+            Self::Plan { steps } => {
                 let described: Vec<String> = steps.iter().map(|s| s.describe()).collect();
                 format!("plan: {}", described.join(", "))
             }
@@ -316,12 +371,15 @@ impl ActionKind {
             | Self::DesktopType { .. }
             | Self::DesktopHotkey { .. }
             | Self::DesktopCloseWindow { .. } => CapabilityTier::T2Destructive,
+            // Opening a folder changes nothing that cannot be undone by
+            // closing the window, so it sits with the reversible actions.
+            Self::DesktopOpenFolder { .. } => CapabilityTier::T1Reversible,
             Self::ExecuteCommand { .. }
             | Self::NetworkRequest { .. }
             | Self::BrowserNavigate { .. }
             | Self::BrowserSnapshot => CapabilityTier::T3System,
             // A plan is exactly as dangerous as its worst step.
-            Self::DesktopPlan { steps } => steps
+            Self::Plan { steps } => steps
                 .iter()
                 .map(|s| s.to_action_kind().default_tier())
                 .max()
@@ -388,17 +446,17 @@ impl ActionKind {
             Self::DesktopCloseWindow { target } => {
                 format!("Allow closing window '{target}'? Unsaved work may be lost.")
             }
+            Self::DesktopOpenFolder { path } => {
+                format!("Allow opening the folder '{path}'?")
+            }
             Self::DesktopWait { ms } => {
                 format!("Wait {ms} milliseconds before the next step?")
             }
-            Self::DesktopPlan { steps } => {
+            Self::Plan { steps } => {
                 // Every step is named. A destructive step inside a workflow
                 // must not be able to hide behind a harmless one.
                 let described: Vec<String> = steps.iter().map(|s| s.describe()).collect();
-                format!(
-                    "Allow this desktop workflow?\n\n- {}",
-                    described.join("\n- ")
-                )
+                format!("Allow this workflow?\n\n- {}", described.join("\n- "))
             }
             _ => format!("Authorize action on '{}'?", self.target_summary()),
         }

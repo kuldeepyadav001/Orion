@@ -182,9 +182,44 @@ pub const ALLOWED_APPS: &[AppEntry] = &[
 ///
 /// Lower-cases, trims, and collapses runs of whitespace so that
 /// "  Open   Calculator " and "open calculator" are the same request.
+///
+/// It also drops the words that carry no meaning for a lookup — the
+/// article in front of the name, and the word that says what kind of
+/// thing it is. The model names the application the way the user did
+/// ("the file manager", "Notepad app"), and the name is what has to
+/// match, not the grammar around it.
 fn normalise(phrase: &str) -> String {
     let lowered = phrase.trim().to_lowercase();
-    lowered.split_whitespace().collect::<Vec<_>>().join(" ")
+    let collapsed = lowered.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    let mut words: Vec<&str> = collapsed.split(' ').collect();
+
+    // A leading article, possessive, or the verb the user used to ask.
+    //
+    // These are the words that carry no meaning for a lookup. The *name*
+    // is what has to match, and the model reports the name the way the
+    // user said it.
+    while let Some(first) = words.first() {
+        if matches!(
+            *first,
+            "the" | "a" | "an" | "my" | "your" | "open" | "launch" | "start" | "run"
+        ) {
+            words.remove(0);
+        } else {
+            break;
+        }
+    }
+
+    // A trailing word that says what kind of thing it is.
+    while let Some(last) = words.last() {
+        if matches!(*last, "app" | "application" | "program" | "programme") {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+
+    words.join(" ")
 }
 
 /// Resolve a phrase to an allowlisted application.
@@ -207,6 +242,13 @@ pub fn resolve(phrase: &str) -> Option<&'static AppEntry> {
         .find(|e| e.aliases.iter().any(|a| *a == needle))
 }
 
+/// The names of every application Orion can open.
+pub fn names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = ALLOWED_APPS.iter().map(|e| e.label).collect();
+    names.sort_unstable();
+    names
+}
+
 /// The message shown when a request is refused.
 ///
 /// It names the application that was asked for and lists what is available.
@@ -215,11 +257,9 @@ pub fn resolve(phrase: &str) -> Option<&'static AppEntry> {
 pub fn refusal_message(phrase: &str) -> String {
     let asked = phrase.trim();
     let asked = if asked.is_empty() { "that" } else { asked };
-    let mut names: Vec<&str> = ALLOWED_APPS.iter().map(|e| e.label).collect();
-    names.sort_unstable();
     format!(
         "I won't open '{asked}'. Orion can only open applications on its allowlist: {}.",
-        names.join(", ")
+        names().join(", ")
     )
 }
 
@@ -248,7 +288,33 @@ pub fn find_on_path(name: &str) -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// The file manager is an application, and its alias list contains
+    /// "folder". The intent model read "open the file manager" as a
+    /// request to open a folder once, and the mapping layer had to
+    /// correct it. The alias has to keep resolving to the application.
+    #[test]
+    fn the_file_manager_is_named_as_an_application() {
+        assert_eq!(resolve("file manager").map(|e| e.id), Some("explorer"));
+        assert_eq!(resolve("folder").map(|e| e.id), Some("explorer"));
+    }
+
     use super::*;
+
+    /// The model names the application the way the user did. The grammar
+    /// around the name must not stop it matching.
+    #[test]
+    fn the_grammar_around_a_name_does_not_stop_it_matching() {
+        assert_eq!(resolve("the file manager").map(|e| e.id), Some("explorer"));
+        assert_eq!(resolve("Notepad app").map(|e| e.id), Some("notepad"));
+        assert_eq!(resolve("  Open   Calculator ").map(|e| e.id), Some("calc"));
+    }
+
+    /// A folder name is not an application, and must not match one.
+    #[test]
+    fn a_folder_name_is_not_an_application() {
+        assert!(resolve("downloads").is_none());
+        assert!(resolve("documents").is_none());
+    }
 
     #[test]
     fn every_entry_has_an_id_a_label_and_a_windows_candidate() {

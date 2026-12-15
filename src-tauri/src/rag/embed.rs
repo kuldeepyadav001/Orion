@@ -330,6 +330,15 @@ impl Embedder {
         Ok(out)
     }
 
+    /// The port this embedder talks to.
+    ///
+    /// The port identifies the server, and so identifies the model behind
+    /// it. Anything that caches vectors needs it, because vectors from one
+    /// model mean nothing to another.
+    pub fn port(&self) -> u16 {
+        self.config.port
+    }
+
     pub async fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
         let mut v = self.embed(&[text.to_string()], EmbedKind::Query).await?;
         v.pop()

@@ -188,6 +188,15 @@ impl EmbedService {
         self.embedder.lock().await.clone()
     }
 
+    /// Install an embedder.
+    ///
+    /// The sidecar startup path installs the embedder once it answers.
+    /// This is for the case where one already exists — a test harness, or
+    /// a sidecar that was started by something else.
+    pub async fn set_embedder(&self, embedder: Arc<Embedder>) {
+        *self.embedder.lock().await = Some(embedder);
+    }
+
     /// Embed one query, or `None` when the embedder is unavailable.
     ///
     /// Returning `None` rather than an error is deliberate: a missing

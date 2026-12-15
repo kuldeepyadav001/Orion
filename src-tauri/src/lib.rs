@@ -20,6 +20,7 @@ pub mod error;
 pub mod executor;
 pub mod hashing;
 pub mod ingest;
+pub mod intent;
 pub mod loading;
 pub mod models;
 pub mod persona;
@@ -898,132 +899,173 @@ async fn send_message(
         })
         .collect();
 
-    // Autonomous Desktop Action Hook (Milestone 9 JARVIS OS Execution):
-    // Works out what the user asked for on the desktop (Calculator,
-    // Notepad, Explorer, Terminal, Window Focus/Close).
+    // The intent step.
+    //
+    // This is what decides whether the message is a request to do
+    // something on the computer or ordinary conversation. Before Phase 2
+    // it was a keyword matcher: any sentence containing "calculator"
+    // opened Calculator, so "explain how a calculator works" opened
+    // Calculator and the question was never asked.
+    //
+    // Now the message goes through the intent step, which has four layers
+    // and can only stop an action, never start one:
+    //
+    //   1. veto    — is this conversation shaped?      -> chat
+    //   2. gate    — is this near any known command?    -> chat
+    //   3. resolve   — the model fills in the slots      -> chat if unsure
+    //   4. capability — the allowlist and the known folders
     //
     // Gated by the global action opt-in: this path acts on the user's
     // desktop without the user clicking anything, so it must not run
     // unless they have said that is allowed.
     //
-    // It also goes through the capability broker. Before Phase 1 this hook
-    // matched keywords and then executed straight away, so a spoken
-    // "close my window" ran with no tier check and no confirmation. Now the
-    // hook only produces a *plan*; the broker prices the plan, the user
-    // approves it when it is destructive, and the executor runs it.
+    // It also goes through the capability broker. The intent step decides
+    // *what* was asked for; the broker decides whether it may happen.
     let actions_enabled = {
         let db = state.db.lock().await;
         actions::get(&db)?.enabled
     };
-    let desktop_allowed = actions_enabled;
-    let desktop_plan = if desktop_allowed {
-        automation::plan_autonomous_desktop_action(&message)
+
+    let intent_outcome = if actions_enabled {
+        Some(intent::decide::plan(&state.engine, &state.embed, &message).await)
     } else {
         None
     };
 
-    if let Some(desktop_plan) = desktop_plan {
+    // A web search the user asked for. The results go into the model's
+    // context, and the chat path answers from them.
+    let mut intent_search_query: Option<String> = None;
+
+    if let Some(outcome) = intent_outcome {
         let emitter = app.clone();
         let session_id_clone = session_id.clone();
         let db_clone = state.db.clone();
 
-        // A refusal changes nothing, so it is answered straight away.
-        if !automation::plan_changes_the_computer(&desktop_plan) {
-            let direct_answer = desktop_plan.success_answer.clone();
-            tauri::async_runtime::spawn(async move {
-                use tauri::Emitter;
-                for chunk in direct_answer.split_inclusive(' ') {
-                    let _ = emitter.emit("chat://token", chunk);
-                    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+        match outcome {
+            // Ordinary conversation. The message goes to the model as a
+            // normal turn, which is the whole point.
+            intent::decide::Outcome::Chat => {}
+
+            // A web search. The results are fetched below and put into the
+            // model's context.
+            intent::decide::Outcome::Search { query, .. } => {
+                intent_search_query = Some(query);
+            }
+
+            // An answer or a refusal. Neither changes the computer, so
+            // both are sent straight back.
+            intent::decide::Outcome::Answer { answer, .. }
+            | intent::decide::Outcome::Refusal { reason: answer, .. } => {
+                tauri::async_runtime::spawn(async move {
+                    use tauri::Emitter;
+                    for chunk in answer.split_inclusive(' ') {
+                        let _ = emitter.emit("chat://token", chunk);
+                        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                    }
+
+                    let db = db_clone.lock().await;
+                    let _ = db.add_message(&session_id_clone, "assistant", &answer);
+
+                    let _ = emitter.emit("chat://done", ());
+                });
+                return Ok(());
+            }
+
+            // A plan. The broker prices it, the user approves it when it
+            // needs that, and the executor runs it.
+            //
+            // A plan with more than one step is approved one step at a
+            // time: the first step waits for the user, and the next step
+            // is only put to them once the previous one has run. A
+            // destructive step cannot hide behind a harmless one.
+            intent::decide::Outcome::Steps { steps, capability } => {
+                let directive = broker::Directive::from_user("multi-step plan");
+
+                match state.broker.evaluate_plan(&directive, steps).await? {
+                    broker::PlanEvaluation::Allowed { action } => {
+                        // The outcome is recorded once, and it says what
+                        // happened. A failure must not also be recorded as
+                        // a success.
+                        let direct_answer =
+                            match executor::execute(&state.automation, &state.browser, &action)
+                                .await
+                            {
+                                Ok(_) => {
+                                    state
+                                        .broker
+                                        .record_outcome(
+                                            &action,
+                                            true,
+                                            "Ran the planned desktop action",
+                                        )
+                                        .await;
+                                    intent::capability::success_answer(&capability)
+                                }
+                                Err(e) => {
+                                    state
+                                        .broker
+                                        .record_outcome(&action, false, &format!("Failed: {e}"))
+                                        .await;
+                                    intent::capability::failure_answer(&capability, &e.to_string())
+                                }
+                            };
+
+                        tauri::async_runtime::spawn(async move {
+                            use tauri::Emitter;
+                            for chunk in direct_answer.split_inclusive(' ') {
+                                let _ = emitter.emit("chat://token", chunk);
+                                tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                            }
+
+                            let db = db_clone.lock().await;
+                            let _ = db.add_message(&session_id_clone, "assistant", &direct_answer);
+
+                            let _ = emitter.emit("chat://done", ());
+                        });
+                        return Ok(());
+                    }
+                    broker::PlanEvaluation::RequiresApproval {
+                        ticket_id,
+                        tier,
+                        prompt,
+                        step_index,
+                        step_count,
+                    } => {
+                        // The plan needs the user's permission. The frontend
+                        // shows the prompt and calls `broker_confirm_ticket`,
+                        // which runs this step exactly once.
+                        use tauri::Emitter;
+                        let _ = app.emit(
+                            "chat://confirmation",
+                            serde_json::json!({
+                                "ticket_id": ticket_id,
+                                "tier": tier.as_str(),
+                                "prompt": prompt,
+                                "step_index": step_index,
+                                "step_count": step_count,
+                                "success_message": intent::capability::success_answer(&capability),
+                                "failure_message": intent::capability::failure_answer(&capability, "the action did not run"),
+                            }),
+                        );
+                        return Ok(());
+                    }
+                    broker::PlanEvaluation::Blocked { reason } => {
+                        let direct_answer = format!("I could not do that. {reason}");
+                        tauri::async_runtime::spawn(async move {
+                            use tauri::Emitter;
+                            for chunk in direct_answer.split_inclusive(' ') {
+                                let _ = emitter.emit("chat://token", chunk);
+                                tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                            }
+
+                            let db = db_clone.lock().await;
+                            let _ = db.add_message(&session_id_clone, "assistant", &direct_answer);
+
+                            let _ = emitter.emit("chat://done", ());
+                        });
+                        return Ok(());
+                    }
                 }
-
-                let db = db_clone.lock().await;
-                let _ = db.add_message(&session_id_clone, "assistant", &direct_answer);
-
-                let _ = emitter.emit("chat://done", ());
-            });
-            return Ok(());
-        }
-
-        let action = broker::ActionKind::DesktopPlan {
-            steps: desktop_plan.steps.clone(),
-        };
-
-        match broker_evaluate(&state, action).await? {
-            broker::EvaluationResult::Allowed { action } => {
-                // The outcome is recorded once, and it says what happened.
-                // A failure must not also be recorded as a success.
-                let direct_answer =
-                    match executor::execute(&state.automation, &state.browser, &action).await {
-                        Ok(_) => {
-                            state
-                                .broker
-                                .record_outcome(&action, true, "Ran the planned desktop action")
-                                .await;
-                            desktop_plan.success_answer.clone()
-                        }
-                        Err(e) => {
-                            state
-                                .broker
-                                .record_outcome(&action, false, &format!("Failed: {e}"))
-                                .await;
-                            format!(
-                                "{}\n\nThe action did not run: {e}",
-                                desktop_plan.failure_answer
-                            )
-                        }
-                    };
-
-                tauri::async_runtime::spawn(async move {
-                    use tauri::Emitter;
-                    for chunk in direct_answer.split_inclusive(' ') {
-                        let _ = emitter.emit("chat://token", chunk);
-                        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
-                    }
-
-                    let db = db_clone.lock().await;
-                    let _ = db.add_message(&session_id_clone, "assistant", &direct_answer);
-
-                    let _ = emitter.emit("chat://done", ());
-                });
-                return Ok(());
-            }
-            broker::EvaluationResult::RequiresConfirmation {
-                ticket_id,
-                tier,
-                prompt,
-            } => {
-                // The plan is destructive, so the user is asked first. The
-                // frontend shows the prompt and calls `broker_confirm_ticket`,
-                // which runs the plan exactly once.
-                use tauri::Emitter;
-                let _ = app.emit(
-                    "chat://confirmation",
-                    serde_json::json!({
-                        "ticket_id": ticket_id,
-                        "tier": tier.as_str(),
-                        "prompt": prompt,
-                        "success_message": desktop_plan.success_answer,
-                        "failure_message": desktop_plan.failure_answer,
-                    }),
-                );
-                return Ok(());
-            }
-            broker::EvaluationResult::Blocked { reason } => {
-                let direct_answer = format!("I could not do that. {reason}");
-                tauri::async_runtime::spawn(async move {
-                    use tauri::Emitter;
-                    for chunk in direct_answer.split_inclusive(' ') {
-                        let _ = emitter.emit("chat://token", chunk);
-                        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
-                    }
-
-                    let db = db_clone.lock().await;
-                    let _ = db.add_message(&session_id_clone, "assistant", &direct_answer);
-
-                    let _ = emitter.emit("chat://done", ());
-                });
-                return Ok(());
             }
         }
     }
@@ -1037,7 +1079,7 @@ async fn send_message(
     // answer then comes from the local model and library, which is what
     // "offline-first" has to mean in practice.
     let search_intent_query = if actions_enabled {
-        search::detect_search_intent(&message)
+        intent_search_query.or_else(|| search::detect_search_intent(&message))
     } else {
         None
     };
@@ -2337,7 +2379,13 @@ async fn desktop_execute_plan(
     // It launches, types, clicks, hotkeys and closes — with actions turned
     // off. See `docs/AUTOMATION-REDESIGN.md` §5.1, finding S-2.
     require_action_opt_in(&state, "desktop_execute_plan").await?;
-    let action = broker::ActionKind::DesktopPlan { steps };
+    // The frontend sends desktop steps; the broker's plan carries the
+    // generalised step type so a plan can also hold browser capabilities.
+    let steps = steps
+        .into_iter()
+        .map(broker::tier::CapabilityStep::Desktop)
+        .collect();
+    let action = broker::ActionKind::Plan { steps };
     broker_run(&state, action).await
 }
 
@@ -3060,9 +3108,22 @@ async fn broker_confirm_ticket(
                 .broker
                 .complete_ticket(&ticket_id, false, &format!("Failed: {e}"))
                 .await;
+            // A failed step stops the plan. Nothing after it runs.
+            state.broker.cancel_plan(&ticket_id).await;
             return Err(e);
         }
     };
+
+    // If this ticket was one step of a multi-step plan, the next step is
+    // put to the user now. The plan is not approved in one go.
+    if let Some((next_ticket_id, tier, prompt)) = state.broker.next_plan_step(&ticket_id).await? {
+        return Ok(broker::ActionOutcome::StepApproved {
+            result,
+            ticket_id: next_ticket_id,
+            tier: tier.as_str().to_string(),
+            prompt,
+        });
+    }
 
     Ok(broker::ActionOutcome::Completed { result })
 }

@@ -37,6 +37,27 @@ dangerous.
 > - The desktop driver is an **accessibility/HTTP driver**, not a real
 >   browser process or a real accessibility bridge. See "Still open" below.
 >
+> **Since Phase 2 a sentence has to be understood before it can do
+> anything.** The keyword matcher that opened Calculator for *"explain how a
+> calculator works"* is gone. A message now goes through `intent/`, whose
+> four layers can only stop an action:
+>
+> - a conversation-shaped sentence never reaches the model;
+> - a sentence that is not closer to a request than to ordinary talk is
+>   treated as chat;
+> - a model answer below the confidence floor, naming a capability Orion
+>   does not have, or written as prose instead of a structured call, is
+>   treated as chat;
+> - **if the model is not running, the answer is chat.** There is no
+>   keyword fallback, because the keyword matcher is the defect this
+>   replaced.
+>
+> A request that does survive those layers still has to pass the
+> application allowlist, and a folder is chosen from a fixed list of
+> well-known folders rather than being a path the user typed. The intent
+> step produces a *plan*; only the broker may authorise it and only
+> `executor.rs` may run it.
+>
 > Section 9 lists the exact corrections, including the ones Phase 1 closed.
 
 ---
@@ -162,6 +183,21 @@ Still open:
 That is now true. The spoken desktop path was the last hold-out: it used to
 match keywords and act directly, and it now produces a *plan* that the broker
 prices before anything runs.
+
+**Phase 2 closed the last way around it.** The spoken desktop path used to
+match keywords and act *directly*; Phase 1 put the broker in front of it,
+but the path in front of the broker was still a keyword matcher, so the
+sentence that reached the broker was not the sentence the user meant.
+"Explain how a calculator works" reached the broker as *launch Calculator*.
+The intent step replaces the matcher, so the broker now prices what the user
+actually asked for — and, when the sentence is not a request, nothing
+reaches the broker at all.
+
+**Still open on this path:**
+
+- A multi-step plan is priced as its worst step and approved **as one
+  workflow**, with every step named in the prompt. The product decision is
+  that each step is approved separately. That is the first item of Phase 3.
 
 ---
 

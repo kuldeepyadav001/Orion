@@ -107,6 +107,43 @@ impl EngineConfig {
     }
 }
 
+/// A tool the model is allowed to call.
+///
+/// This is the OpenAI wire format, which llama.cpp's server speaks. The
+/// model is given a typed description of a capability and, if it decides
+/// the user wants that capability, it emits a call with the arguments
+/// filled in.
+///
+/// The point is that the model produces a *typed value*, not a guess. The
+/// capability broker then decides whether that value may run — exactly the
+/// shape the broker's `ActionKind` machinery was built for.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// A JSON Schema object describing the arguments.
+    pub parameters: serde_json::Value,
+}
+
+/// A tool call the model made.
+#[derive(Debug, Clone)]
+pub struct ToolCall {
+    pub name: String,
+    /// The arguments, parsed from the JSON string the wire format uses.
+    pub arguments: serde_json::Value,
+}
+
+/// What a tool-calling completion came back with.
+///
+/// The sidecar may answer with a tool call, with plain text, or with both.
+/// A model that does not support tool calling answers with text, so the
+/// text is kept: the caller can try to read a structured answer out of it.
+#[derive(Debug, Clone)]
+pub struct ToolReply {
+    pub call: Option<ToolCall>,
+    pub content: String,
+}
+
 /// Where a measured throughput number came from.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -323,6 +360,94 @@ impl Engine {
         if let Some(flag) = self.cancel.lock().await.take() {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// Ask the model to fill in a tool, and read back what it chose.
+    ///
+    /// This is the structured half of the intent step: the model is offered
+    /// a typed description of a capability and answers with a typed value.
+    ///
+    /// It is deliberately *not* a stream. The answer is a small JSON object,
+    /// and a stream would only make it harder to parse. The reply keeps the
+    /// plain text too, because a model that does not support tool calling
+    /// answers with text — and the caller can still read a structured
+    /// answer out of it.
+    pub async fn chat_tool(
+        &self,
+        messages: Vec<ChatMessage>,
+        tools: Vec<ToolSpec>,
+    ) -> Result<ToolReply> {
+        self.touch_activity();
+        let Some(cfg) = self.config().await else {
+            return Err(OrionError::Engine("engine not configured".into()));
+        };
+
+        // `tool_choice` is deliberately not sent. llama-server rejects the
+        // parameter outright, and the model calls a tool when it wants one
+        // anyway — which is the behaviour this wants.
+        //
+        // `max_tokens` matters more than it looks. Without it the server
+        // generates until it fills the context window, so a request that
+        // should answer in thirty tokens takes thousands. The intent
+        // answer is a small JSON object; two hundred tokens is ample.
+        let body = serde_json::json!({
+            "messages": messages,
+            "tools": tools,
+            "stream": false,
+            "temperature": 0.0,
+            "max_tokens": 256,
+            "cache_prompt": true,
+        });
+
+        let resp = self
+            .http
+            .post(format!("{}/v1/chat/completions", cfg.base_url()))
+            .bearer_auth(&cfg.auth_token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| OrionError::Engine(format!("request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let code = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(OrionError::Engine(format!(
+                "engine returned {code}: {text}"
+            )));
+        }
+
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| OrionError::Engine(format!("engine sent an unreadable reply: {e}")))?;
+
+        let message = json
+            .pointer("/choices/0/message")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+
+        let content = message
+            .get("content")
+            .and_then(|c| c.as_str())
+            .unwrap_or_default()
+            .to_string();
+
+        // The wire format carries the arguments as a JSON *string*, which
+        // has to be parsed a second time.
+        let call = message
+            .get("tool_calls")
+            .and_then(|calls| calls.as_array())
+            .and_then(|calls| calls.first())
+            .and_then(|call| call.get("function"))
+            .and_then(|f| {
+                let name = f.get("name")?.as_str()?.to_string();
+                let raw = f.get("arguments").and_then(|a| a.as_str()).unwrap_or("{}");
+                let arguments = serde_json::from_str::<serde_json::Value>(raw)
+                    .unwrap_or(serde_json::Value::Null);
+                Some(ToolCall { name, arguments })
+            });
+
+        Ok(ToolReply { call, content })
     }
 
     /// Stream a chat completion, invoking `on_token` for each text delta.
