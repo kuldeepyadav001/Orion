@@ -50,14 +50,21 @@ cleanup() {
   for p in "${APP_PIDS[@]}" "${DBUS_PIDS[@]}" "${XVFB_PIDS[@]}"; do
     kill "$p" 2>/dev/null
   done
-  # The dev server is started through npm, which starts node; killing
-  # npm alone leaves node holding the port.
-  pkill -f "vite.*1420" 2>/dev/null
-  pkill -f "npm run dev" 2>/dev/null
+  # The dev server is started in its own process group, because `npm
+  # run dev` starts node as a child: killing npm alone leaves node
+  # holding the port. Only the group this script started is killed —
+  # a dev server that was already running belongs to whoever started
+  # it.
+  if [ -n "${VITE_PGID:-}" ]; then
+    kill -- "-$VITE_PGID" 2>/dev/null
+  fi
   sleep 1
   for p in "${APP_PIDS[@]}" "${DBUS_PIDS[@]}" "${XVFB_PIDS[@]}"; do
     kill -9 "$p" 2>/dev/null
   done
+  if [ -n "${VITE_PGID:-}" ]; then
+    kill -9 -- "-$VITE_PGID" 2>/dev/null
+  fi
   # No `wait` here: a background job that ignores SIGTERM would
   # otherwise hold the script open forever.
   sleep 1
@@ -141,8 +148,9 @@ echo "=== the real application ==="
 if curl -sSf -o /dev/null --max-time 4 http://localhost:1420/ 2>/dev/null; then
   echo "    reusing the frontend dev server already on port 1420"
 else
-  npm run dev >"$WORK/vite.log" 2>&1 &
-  APP_PIDS+=($!)
+  # Its own process group, so the whole tree can be killed later.
+  setsid npm run dev >"$WORK/vite.log" 2>&1 &
+  VITE_PGID=$!
   sleep 8
 fi
 
