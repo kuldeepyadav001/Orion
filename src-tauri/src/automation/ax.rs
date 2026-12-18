@@ -97,16 +97,26 @@ pub fn format_os_tree_to_text(root: &OsElement, indent: usize) -> String {
 }
 
 /// Flattens interactive elements into a quick lookup list.
+///
+/// Each entry records the window the element is in, so the model can say
+/// "the Save button in the Invoice window" rather than "the Save
+/// button", which on a real desktop is often ambiguous.
 pub fn collect_os_interactive_refs(
     root: &OsElement,
     window_title: &str,
     out: &mut Vec<OsInteractiveRef>,
 ) {
+    collect_in_window(root, window_title, out);
+}
+
+/// The interactive elements inside one window.
+fn collect_in_window(root: &OsElement, window_title: &str, out: &mut Vec<OsInteractiveRef>) {
     let is_interactive = matches!(
         root.role.to_lowercase().as_str(),
         "button"
             | "edit"
             | "textbox"
+            | "text"
             | "menuitem"
             | "tab"
             | "tabitem"
@@ -116,6 +126,8 @@ pub fn collect_os_interactive_refs(
             | "listitem"
             | "hyperlink"
             | "splitbutton"
+            | "togglebutton"
+            | "slider"
             | "window"
     );
 
@@ -130,8 +142,15 @@ pub fn collect_os_interactive_refs(
         });
     }
 
+    // A window's own children belong to that window.
+    let title = if root.role.eq_ignore_ascii_case("window") && !root.name.trim().is_empty() {
+        root.name.as_str()
+    } else {
+        window_title
+    };
+
     for child in &root.children {
-        collect_os_interactive_refs(child, window_title, out);
+        collect_in_window(child, title, out);
     }
 }
 
@@ -183,5 +202,52 @@ mod tests {
         assert_eq!(refs.len(), 3);
         assert_eq!(refs[1].ref_id, "@d2");
         assert_eq!(refs[1].center_coords, Some([500, 410]));
+
+        // Each entry says which window it is in, so the model can
+        // disambiguate two "Save" buttons on two windows.
+        assert_eq!(refs[1].window_title, "Untitled - Notepad");
+    }
+
+    /// Two windows with the same button name are told apart by the
+    /// window each belongs to.
+    #[test]
+    fn a_reference_records_its_window() {
+        let window = |name: &str, ref_id: &str| OsElement {
+            ref_id: ref_id.into(),
+            role: "Window".into(),
+            name: name.into(),
+            class_name: None,
+            rect: None,
+            enabled: true,
+            focused: false,
+            children: vec![OsElement {
+                ref_id: format!("{ref_id}-save"),
+                role: "Button".into(),
+                name: "Save".into(),
+                class_name: None,
+                rect: None,
+                enabled: true,
+                focused: false,
+                children: vec![],
+            }],
+        };
+
+        let root = OsElement {
+            ref_id: "@d0".into(),
+            role: "Desktop".into(),
+            name: "Desktop".into(),
+            class_name: None,
+            rect: None,
+            enabled: true,
+            focused: false,
+            children: vec![window("Invoice", "@d1"), window("Receipt", "@d2")],
+        };
+
+        let mut refs = Vec::new();
+        collect_os_interactive_refs(&root, "", &mut refs);
+        let saves: Vec<_> = refs.iter().filter(|r| r.name == "Save").collect();
+        assert_eq!(saves.len(), 2);
+        assert_eq!(saves[0].window_title, "Invoice");
+        assert_eq!(saves[1].window_title, "Receipt");
     }
 }

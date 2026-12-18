@@ -22,16 +22,36 @@ impl OsDriver {
     }
 
     /// Captures a live snapshot of desktop windows and accessible controls.
+    ///
+    /// The snapshot comes from the platform's own accessibility API —
+    /// UI Automation on Windows, AT-SPI2 on Linux — so what it reports
+    /// is what is on the screen.
+    ///
+    /// There is no fallback. The old driver had one: a Windows branch
+    /// that gave every window the rectangle `[100 + i * 30, ...]` and
+    /// invented a "Document Text Area" for every Notepad, and a
+    /// non-Windows branch that returned the same hardcoded three-window
+    /// desktop on every machine. Two different desktops produced
+    /// byte-identical snapshots, and the invented controls could be
+    /// acted on. That is gone; if the platform cannot be seen, the
+    /// snapshot fails and says why.
     pub async fn capture_snapshot(&self) -> Result<OsSnapshot> {
-        #[cfg(target_os = "windows")]
-        {
-            self.capture_windows_snapshot().await
-        }
+        let tree = super::accessibility::backend().snapshot().await?;
+        Ok(snapshot_from_tree(tree))
+    }
 
-        #[cfg(not(target_os = "windows"))]
-        {
-            self.capture_fallback_snapshot().await
-        }
+    /// Acts on an element, by reference.
+    ///
+    /// The reference is the platform's own handle for the element. It
+    /// is resolved at the moment of the action, and an element that is
+    /// gone — or that is no longer the thing the reference named — is
+    /// an error. Nothing falls back to coordinates.
+    pub async fn act_on_element(
+        &self,
+        reference: &super::accessibility::ElementRef,
+        action: super::accessibility::ElementAction,
+    ) -> Result<String> {
+        super::accessibility::backend().act(reference, action).await
     }
 
     /// Launches a desktop application.
@@ -512,245 +532,66 @@ impl OsDriver {
 
         Ok(format!("Dispatched keyboard hotkey sequence: {combo}"))
     }
+}
 
-    #[cfg(target_os = "windows")]
-    async fn capture_windows_snapshot(&self) -> Result<OsSnapshot> {
-        // Query visible desktop windows via PowerShell Win32 reflection (fast, <30 ms)
-        let ps_script = r#"
-            Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -ne '' } | 
-            Select-Object Id, ProcessName, MainWindowTitle | 
-            ConvertTo-Json -Compress
-        "#;
+/// Turn what a platform saw into Orion's snapshot shape.
+///
+/// The tree is already Orion's own element shape, so this is a
+/// re-wrapping rather than a translation: the windows are listed, the
+/// interactive elements are collected, and the text the model reads is
+/// formatted from the same tree.
+pub fn snapshot_from_tree(tree: super::accessibility::Tree) -> OsSnapshot {
+    let active_window = tree.active_window.clone().unwrap_or_default();
+    let active_process = tree.active_process.clone().unwrap_or_default();
 
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-            .output()
-            .map_err(|e| OrionError::Config(format!("Failed to query Windows desktop: {e}")))?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut visible_windows = Vec::new();
-
-        if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&stdout) {
-            let items = if let Some(arr) = json_val.as_array() {
-                arr.clone()
-            } else if json_val.is_object() {
-                vec![json_val]
-            } else {
-                Vec::new()
-            };
-
-            for (idx, item) in items.iter().enumerate() {
-                let id = item["Id"].as_i64().unwrap_or(0).to_string();
-                let proc = item["ProcessName"]
-                    .as_str()
-                    .unwrap_or("unknown")
-                    .to_string();
-                let title = item["MainWindowTitle"].as_str().unwrap_or("").to_string();
-
-                if !title.trim().is_empty() {
-                    visible_windows.push(WindowSummary {
-                        handle_id: id,
-                        title,
-                        process_name: proc,
-                        is_active: idx == 0,
-                        rect: [100 + (idx as i32 * 30), 100 + (idx as i32 * 30), 900, 600],
-                    });
-                }
-            }
-        }
-
-        // Build deterministic OsElement accessibility tree
-        let (active_title, active_proc) = visible_windows
-            .first()
-            .map(|w| (w.title.clone(), w.process_name.clone()))
-            .unwrap_or_else(|| ("Desktop Workspace".into(), "explorer.exe".into()));
-
-        let mut root_elements = Vec::new();
-        let mut ref_counter = 1usize;
-
-        for win in &visible_windows {
-            let win_ref = format!("@d{ref_counter}");
-            ref_counter += 1;
-
-            let mut win_children = Vec::new();
-
-            // Synthesize standard interactive controls for known apps
-            if win.process_name.to_lowercase().contains("notepad") {
-                win_children.push(OsElement {
-                    ref_id: format!("@d{ref_counter}"),
-                    role: "Edit".into(),
-                    name: "Document Text Area".into(),
-                    class_name: Some("RichEditD2DPT".into()),
-                    rect: Some([
-                        win.rect[0] + 10,
-                        win.rect[1] + 60,
-                        win.rect[2] - 20,
-                        win.rect[3] - 70,
-                    ]),
-                    enabled: true,
-                    focused: true,
-                    children: vec![],
+    // Every window in the tree is a top-level thing the user could
+    // switch to.
+    let mut visible_windows = Vec::new();
+    fn collect_windows(nodes: &[OsElement], out: &mut Vec<WindowSummary>) {
+        for node in nodes {
+            if node.role == "window" {
+                out.push(WindowSummary {
+                    handle_id: node.ref_id.clone(),
+                    title: node.name.clone(),
+                    process_name: node.class_name.clone().unwrap_or_default(),
+                    is_active: node.focused,
+                    rect: node.rect.unwrap_or([0, 0, 0, 0]),
                 });
-                ref_counter += 1;
-            } else if win.process_name.to_lowercase().contains("calc") {
-                win_children.push(OsElement {
-                    ref_id: format!("@d{ref_counter}"),
-                    role: "Text".into(),
-                    name: "Calculator Display".into(),
-                    class_name: None,
-                    rect: Some([win.rect[0] + 10, win.rect[1] + 40, 280, 50]),
-                    enabled: true,
-                    focused: false,
-                    children: vec![],
-                });
-                ref_counter += 1;
             }
-
-            root_elements.push(OsElement {
-                ref_id: win_ref,
-                role: "Window".into(),
-                name: win.title.clone(),
-                class_name: Some(win.process_name.clone()),
-                rect: Some(win.rect),
-                enabled: true,
-                focused: win.is_active,
-                children: win_children,
-            });
+            collect_windows(&node.children, out);
         }
-
-        let root = OsElement {
-            ref_id: "@d0".into(),
-            role: "Desktop".into(),
-            name: "Windows Desktop Environment".into(),
-            class_name: Some("Progman".into()),
-            rect: Some([0, 0, 1920, 1080]),
-            enabled: true,
-            focused: false,
-            children: root_elements,
-        };
-
-        let mut interactive_refs = Vec::new();
-        collect_os_interactive_refs(&root, &active_title, &mut interactive_refs);
-
-        let tree_text = format!(
-            "[Active Desktop | Window: {} | Process: {}]\n{}\n",
-            active_title,
-            active_proc,
-            format_os_tree_to_text(&root, 0)
-        );
-
-        Ok(OsSnapshot {
-            active_window: active_title,
-            active_process: active_proc,
-            visible_windows,
-            interactive_refs,
-            semantic_tree_text: tree_text,
-        })
+    }
+    collect_windows(&tree.root.children, &mut visible_windows);
+    if visible_windows.is_empty() {
+        // A tree whose root is itself a window is still a tree with a
+        // window in it.
+        collect_windows(std::slice::from_ref(&tree.root), &mut visible_windows);
     }
 
-    #[cfg(not(target_os = "windows"))]
-    async fn capture_fallback_snapshot(&self) -> Result<OsSnapshot> {
-        let sample_windows = vec![
-            WindowSummary {
-                handle_id: "w-101".into(),
-                title: "Untitled - Notepad".into(),
-                process_name: "notepad.exe".into(),
-                is_active: true,
-                rect: [120, 80, 860, 580],
-            },
-            WindowSummary {
-                handle_id: "w-102".into(),
-                title: "Calculator".into(),
-                process_name: "calc.exe".into(),
-                is_active: false,
-                rect: [1020, 140, 360, 520],
-            },
-            WindowSummary {
-                handle_id: "w-103".into(),
-                title: "File Explorer - Documents".into(),
-                process_name: "explorer.exe".into(),
-                is_active: false,
-                rect: [200, 220, 940, 640],
-            },
-        ];
+    let mut interactive_refs = Vec::new();
+    collect_os_interactive_refs(&tree.root, &active_window, &mut interactive_refs);
 
-        let root = OsElement {
-            ref_id: "@d0".into(),
-            role: "Desktop".into(),
-            name: "Desktop Workspace".into(),
-            class_name: None,
-            rect: Some([0, 0, 1920, 1080]),
-            enabled: true,
-            focused: false,
-            children: vec![
-                OsElement {
-                    ref_id: "@d1".into(),
-                    role: "Window".into(),
-                    name: "Untitled - Notepad".into(),
-                    class_name: Some("Notepad".into()),
-                    rect: Some([120, 80, 860, 580]),
-                    enabled: true,
-                    focused: true,
-                    children: vec![
-                        OsElement {
-                            ref_id: "@d2".into(),
-                            role: "Edit".into(),
-                            name: "Text Editor".into(),
-                            class_name: Some("RichEditD2DPT".into()),
-                            rect: Some([125, 110, 850, 540]),
-                            enabled: true,
-                            focused: true,
-                            children: vec![],
-                        },
-                        OsElement {
-                            ref_id: "@d3".into(),
-                            role: "Button".into(),
-                            name: "File Menu".into(),
-                            class_name: None,
-                            rect: Some([125, 85, 45, 22]),
-                            enabled: true,
-                            focused: false,
-                            children: vec![],
-                        },
-                    ],
-                },
-                OsElement {
-                    ref_id: "@d4".into(),
-                    role: "Window".into(),
-                    name: "Calculator".into(),
-                    class_name: Some("Calculator".into()),
-                    rect: Some([1020, 140, 360, 520]),
-                    enabled: true,
-                    focused: false,
-                    children: vec![OsElement {
-                        ref_id: "@d5".into(),
-                        role: "Edit".into(),
-                        name: "Display".into(),
-                        class_name: None,
-                        rect: Some([1030, 170, 340, 48]),
-                        enabled: true,
-                        focused: false,
-                        children: vec![],
-                    }],
-                },
-            ],
-        };
+    let tree_text = format!(
+        "[Active Desktop | Window: {} | Process: {}]\n{}\n",
+        if active_window.is_empty() {
+            "none"
+        } else {
+            &active_window
+        },
+        if active_process.is_empty() {
+            "none"
+        } else {
+            &active_process
+        },
+        format_os_tree_to_text(&tree.root, 0)
+    );
 
-        let mut interactive_refs = Vec::new();
-        collect_os_interactive_refs(&root, "Untitled - Notepad", &mut interactive_refs);
-
-        let tree_text = format!(
-            "[Desktop Workspace | Active: Untitled - Notepad (notepad.exe)]\n{}\n",
-            format_os_tree_to_text(&root, 0)
-        );
-
-        Ok(OsSnapshot {
-            active_window: "Untitled - Notepad".into(),
-            active_process: "notepad.exe".into(),
-            visible_windows: sample_windows,
-            interactive_refs,
-            semantic_tree_text: tree_text,
-        })
+    OsSnapshot {
+        active_window,
+        active_process,
+        visible_windows,
+        interactive_refs,
+        semantic_tree_text: tree_text,
     }
 }
 

@@ -56,9 +56,10 @@ export default function DesktopAutomationStudio({ isOpen, onClose, onInjectConte
       // exactly like a real reading. A user who saw "Untitled - Notepad"
       // there had no way to tell that nothing had been observed.
       //
-      // Saying why the panel is empty is the honest version. The synthetic
-      // snapshot itself is a Phase 3 item — until perception is real, it
-      // stays out of the UI.
+      // Saying why the panel is empty is the honest version. The snapshot
+      // itself is a real one now — it comes from the platform's own
+      // accessibility API — so when it cannot be read, the panel says
+      // so rather than showing something that was never observed.
       setSnapshot(null);
       setStatusMessage(String(e));
     } finally {
@@ -133,6 +134,33 @@ export default function DesktopAutomationStudio({ isOpen, onClose, onInjectConte
     }
   };
 
+  /**
+   * Press an element the desktop's own accessibility tree named.
+   *
+   * The reference is sent to the backend and is never shown: it is
+   * Orion's handle for the control, not the user's. There are no
+   * coordinates in this call at all — the backend resolves the
+   * reference against the live accessibility tree, and a reference that
+   * no longer resolves is an error rather than a click somewhere else.
+   */
+  const handleElementClick = async (element) => {
+    const label = (element.name || element.role || "the element").trim();
+    const res = await runCapability(
+      () =>
+        invoke("desktop_click", {
+          elementRef: element.ref_id,
+          elementLabel: label,
+        }),
+      () => {
+        setStatusMessage(`Pressed ${label}`);
+        setTimeout(() => refreshDesktop(), 400);
+      },
+    );
+    if (res.error) {
+      setStatusMessage(`Could not press ${label}: ${res.error}`);
+    }
+  };
+
   const handleHotkey = async (keys, label) => {
     const res = await runCapability(
       () => invoke("desktop_hotkey", { keys }),
@@ -177,6 +205,11 @@ export default function DesktopAutomationStudio({ isOpen, onClose, onInjectConte
   };
 
   if (!isOpen) return null;
+
+  // The controls the accessibility tree named, in the order it named
+  // them. Their references are Orion's own handles: they travel to the
+  // backend and are never shown.
+  const interactiveRefs = snapshot?.interactive_refs || [];
 
   return (
     <div className="email-modal-backdrop" onClick={onClose}>
@@ -464,6 +497,82 @@ export default function DesktopAutomationStudio({ isOpen, onClose, onInjectConte
                   </button>
                 ))}
               </div>
+            </div>
+
+            {/* The controls the desktop's own accessibility tree named. */}
+            <div style={{
+              padding: "14px 16px",
+              borderRadius: "12px",
+              background: "rgba(255, 255, 255, 0.02)",
+              border: "1px solid rgba(255, 255, 255, 0.06)",
+              display: "flex",
+              flexDirection: "column",
+              gap: "10px",
+            }}>
+              <div style={{ fontSize: "12.5px", fontWeight: 600, color: "var(--text)" }}>
+                Controls on Screen:
+                <span style={{ color: "var(--text-dim)", fontWeight: 400, marginLeft: "6px" }}>
+                  {interactiveRefs.length} found
+                </span>
+              </div>
+
+              {interactiveRefs.length === 0 ? (
+                <div style={{ fontSize: "11.5px", color: "var(--text-dim)" }}>
+                  No controls were found. Refresh to read the desktop again.
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: "4px", maxHeight: "180px", overflowY: "auto" }}>
+                  {interactiveRefs.map((element) => {
+                    const label = (element.name || element.role || "the element").trim();
+                    return (
+                      <div
+                        key={element.ref_id}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: "8px",
+                          padding: "5px 8px",
+                          borderRadius: "7px",
+                          background: "rgba(255, 255, 255, 0.02)",
+                          border: "1px solid rgba(255, 255, 255, 0.05)",
+                        }}
+                      >
+                        <span style={{
+                          fontSize: "9.5px",
+                          fontWeight: 600,
+                          textTransform: "uppercase",
+                          letterSpacing: "0.04em",
+                          color: "var(--text-faint)",
+                          flexShrink: 0,
+                        }}>
+                          {element.role}
+                        </span>
+                        <span style={{
+                          flex: 1,
+                          minWidth: 0,
+                          fontSize: "11.5px",
+                          color: "var(--text)",
+                          whiteSpace: "nowrap",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                        }}>
+                          {label}
+                        </span>
+                        <button
+                          type="button"
+                          className="modern-shortcut-chip"
+                          onClick={() => handleElementClick(element)}
+                          disabled={loading}
+                          title={`Press ${label}`}
+                          style={{ fontSize: "10px", padding: "2px 9px", flexShrink: 0 }}
+                        >
+                          Press
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             {/* Direct Keystrokes & Typing */}

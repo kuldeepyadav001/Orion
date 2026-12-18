@@ -6655,6 +6655,112 @@ kbd {
   background: #0369a1;
 }
 
+/* ---------- Browser panel: real page elements ---------- */
+
+/*
+ * The elements the page's own accessibility tree named.
+ *
+ * The references are internal handles and are never rendered — only the
+ * element's accessible name and its role. The panel lists what the
+ * browser actually found; it does not invent a page to fill the space.
+ */
+.browser-element-bar {
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(56, 189, 248, 0.18);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.browser-element-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #38bdf8;
+}
+
+.browser-element-count {
+  font-size: 10px;
+  color: var(--text-dim);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.browser-element-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 170px;
+  overflow-y: auto;
+}
+
+.browser-element-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.browser-element-role {
+  font-size: 9.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-faint);
+  flex-shrink: 0;
+  min-width: 62px;
+}
+
+.browser-element-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.browser-type-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  padding-top: 8px;
+}
+
+.browser-type-target {
+  max-width: 190px;
+  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 7px;
+  color: var(--text);
+  font-size: 11.5px;
+  padding: 5px 8px;
+  outline: none;
+}
+
+.browser-status-banner {
+  margin-bottom: 12px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: rgba(6, 182, 212, 0.12);
+  border: 1px solid rgba(6, 182, 212, 0.28);
+  color: #38bdf8;
+  font-size: 12px;
+  font-weight: 500;
+}
+
 /* ---------- Live Web Sources Chips ---------- */
 .web-results-chips {
   margin-top: 10px;

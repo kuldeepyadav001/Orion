@@ -204,7 +204,7 @@ fn save_stepdown_state(db: &Db, state: &stepdown::StepDownState) -> Result<()> {
 /// * the plan says "offer to step down", so by default the user is
 ///   asked before anything is reloaded;
 /// * the user always wins — an explicit tier choice stops this entirely.
-async fn maybe_step_down(app: &tauri::AppHandle, state: &AppState) {
+async fn maybe_step_down<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppState) {
     // Never touch the engine while it is answering.
     if state.engine.is_generating() {
         return;
@@ -319,8 +319,8 @@ async fn maybe_step_down(app: &tauri::AppHandle, state: &AppState) {
 /// an answer and must not wait for the next model to load before they
 /// can type again.
 #[allow(clippy::too_many_arguments)]
-async fn perform_step_down(
-    app: &tauri::AppHandle,
+async fn perform_step_down<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     state: &AppState,
     from: Tier,
     to: Tier,
@@ -511,7 +511,10 @@ async fn reset_tier_selection(state: State<'_, AppState>) -> Result<Tier> {
 /// done happens now: the smaller model is loaded and the tier is
 /// remembered.
 #[tauri::command]
-async fn accept_stepdown(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<Tier> {
+async fn accept_stepdown<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, AppState>,
+) -> Result<Tier> {
     let offer = {
         let sd = state.stepdown_state.lock().await;
         sd.pending_offer.clone()
@@ -611,8 +614,8 @@ pub struct EngineLoadingSettings {
 }
 
 #[tauri::command]
-async fn engine_loading_settings(
-    app: tauri::AppHandle,
+async fn engine_loading_settings<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<EngineLoadingSettings> {
     let raw = {
@@ -640,8 +643,8 @@ async fn engine_loading_settings(
 /// was started with until it is swapped out, because changing it under a
 /// running generation would invalidate the conversation in flight.
 #[tauri::command]
-async fn set_engine_context_tokens(
-    app: tauri::AppHandle,
+async fn set_engine_context_tokens<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     context_tokens: u32,
 ) -> Result<EngineLoadingSettings> {
@@ -695,8 +698,8 @@ const MODEL_UNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// `spawn` + `OnceCell` handles the race where several messages arrive during
 /// loading: one starts the engine, and all of them wait on the same health
 /// check.
-async fn ensure_engine(
-    app: &tauri::AppHandle,
+async fn ensure_engine<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     state: &State<'_, AppState>,
     role: residency::ModelRole,
 ) -> Result<()> {
@@ -746,9 +749,9 @@ async fn ensure_engine(
 }
 
 #[tauri::command]
-async fn send_message(
+async fn send_message<R: tauri::Runtime>(
     message: String,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<()> {
     if !state.is_unlocked.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1698,8 +1701,8 @@ async fn triage_inbox_email(id: String, state: State<'_, AppState>) -> Result<Tr
 /// Returns `None` when the engine is unavailable or the generation
 /// fails -- the caller falls back to the template.
 #[allow(clippy::too_many_arguments)]
-async fn generate_reply_with_model(
-    app: &tauri::AppHandle,
+async fn generate_reply_with_model<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     state: &State<'_, AppState>,
     sender: &str,
     sender_name: &str,
@@ -1752,12 +1755,12 @@ async fn generate_reply_with_model(
 /// Rule R-5 holds either way: the draft is saved for a human to read and
 /// dispatch. Nothing is sent.
 #[tauri::command]
-async fn draft_email_response(
+async fn draft_email_response<R: tauri::Runtime>(
     id: String,
     tone: String,
     user_name: Option<String>,
     custom_directive: Option<String>,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<String> {
     require_action_opt_in(&state, "draft_email_response").await?;
@@ -2063,6 +2066,110 @@ async fn browser_last_page(state: State<'_, AppState>) -> Result<Option<browser:
     Ok(state.browser.last_page().await)
 }
 
+/// A browser action and the page it left behind.
+///
+/// A click or a keystroke changes the page, and the panel has to show the
+/// page as it is *now* — otherwise the user clicks "Search" and is shown
+/// the form they were already looking at. The page therefore travels with
+/// the outcome, alongside the confirmation ticket when the broker is
+/// holding the action.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserActionOutcome {
+    /// The page as it is after the action ran.
+    page: Option<browser::ax::AxSnapshot>,
+    /// The confirmation ticket, when the broker wants one.
+    confirmation: Option<broker::ActionOutcome>,
+}
+
+/// Press an element on the page the browser is showing.
+///
+/// The reference comes from the page's own accessibility tree, and it is
+/// resolved against the browser's DOM at the moment of the click — so the
+/// thing that is pressed is the thing the reference named. A reference
+/// that no longer resolves is an error, never a click somewhere else.
+///
+/// Pressing an element is T2: it changes a page the user did not build,
+/// so the broker asks first.
+#[tauri::command]
+async fn browser_click(
+    element_ref: String,
+    element_label: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<BrowserActionOutcome> {
+    require_action_opt_in(&state, "browser_click").await?;
+
+    let action = broker::ActionKind::BrowserClick {
+        element_ref: element_ref.clone(),
+        label: element_label,
+    };
+    match broker_evaluate(&state, action).await? {
+        broker::EvaluationResult::Allowed { action } => {
+            broker_execute(&state, &action).await?;
+            Ok(BrowserActionOutcome {
+                page: state.browser.last_page().await,
+                confirmation: None,
+            })
+        }
+        broker::EvaluationResult::RequiresConfirmation {
+            ticket_id,
+            tier,
+            prompt,
+        } => Ok(BrowserActionOutcome {
+            page: None,
+            confirmation: Some(broker::ActionOutcome::NeedsConfirmation {
+                ticket_id,
+                tier: tier.as_str().to_string(),
+                prompt,
+            }),
+        }),
+        broker::EvaluationResult::Blocked { reason } => Err(OrionError::Security(reason)),
+    }
+}
+
+/// Type into an element on the page the browser is showing.
+///
+/// Like a click, this is resolved against the browser's DOM at the moment
+/// it happens, and like a click it is T2: it puts text into something the
+/// user did not build, so the broker asks first.
+#[tauri::command]
+async fn browser_type(
+    element_ref: String,
+    text: String,
+    element_label: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<BrowserActionOutcome> {
+    require_action_opt_in(&state, "browser_type").await?;
+
+    let action = broker::ActionKind::BrowserType {
+        element_ref: element_ref.clone(),
+        text: text.clone(),
+        label: element_label,
+    };
+    match broker_evaluate(&state, action).await? {
+        broker::EvaluationResult::Allowed { action } => {
+            broker_execute(&state, &action).await?;
+            Ok(BrowserActionOutcome {
+                page: state.browser.last_page().await,
+                confirmation: None,
+            })
+        }
+        broker::EvaluationResult::RequiresConfirmation {
+            ticket_id,
+            tier,
+            prompt,
+        } => Ok(BrowserActionOutcome {
+            page: None,
+            confirmation: Some(broker::ActionOutcome::NeedsConfirmation {
+                ticket_id,
+                tier: tier.as_str().to_string(),
+                prompt,
+            }),
+        }),
+        broker::EvaluationResult::Blocked { reason } => Err(OrionError::Security(reason)),
+    }
+}
+
 #[tauri::command]
 async fn browser_close(state: State<'_, AppState>) -> Result<()> {
     // Closing a browser session changes nothing outside Orion, so it is T0
@@ -2321,6 +2428,7 @@ async fn desktop_click(
     x: Option<i32>,
     y: Option<i32>,
     button: Option<String>,
+    element_label: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<broker::ActionOutcome> {
     require_action_opt_in(&state, "desktop_click").await?;
@@ -2329,6 +2437,7 @@ async fn desktop_click(
         x,
         y,
         button,
+        label: element_label,
     };
     broker_run(&state, action).await
 }
@@ -2575,7 +2684,9 @@ pub fn locate_binaries_dir() -> Option<std::path::PathBuf> {
 /// canonicalisation inside Tauri therefore fails and it falls back to
 /// `/usr/lib/orion`, which does not exist. Probe every plausible installed
 /// location instead of trusting a single path.
-pub fn bundled_libraries_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+pub fn bundled_libraries_dir<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<std::path::PathBuf> {
     use tauri::Manager;
 
     let resource_dir = app.path().resource_dir().ok();
@@ -2663,7 +2774,9 @@ pub fn bundled_libraries_candidates(
 /// Windows resolves its DLLs through the executable's own directory
 /// rather than the working directory, so the working directory is left
 /// alone there.
-pub fn sidecar_working_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+pub fn sidecar_working_dir<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<std::path::PathBuf> {
     if !cfg!(windows) {
         if let Some(dir) = bundled_libraries_dir(app) {
             return Some(dir);
@@ -2800,8 +2913,8 @@ async fn voice_status(state: State<'_, AppState>) -> Result<voice::VoiceStatus> 
 
 /// Open the microphone.
 #[tauri::command]
-async fn voice_start(
-    app: tauri::AppHandle,
+async fn voice_start<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<voice::VoiceStatus> {
     let (ok, why) = voice::VoiceService::availability(&models_dir(), &whisper_cli_path());
@@ -2833,7 +2946,7 @@ async fn voice_trigger(state: State<'_, AppState>) -> Result<voice::VoiceStatus>
 /// Putting the cadence in the UI was the first design and it was wrong: the
 /// renderer can be throttled when the window is hidden — which is exactly
 /// when a tray-resident voice assistant most needs to be listening.
-fn spawn_voice_loop(app: tauri::AppHandle, state: &AppState) {
+fn spawn_voice_loop<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: &AppState) {
     let vsvc = state.voice.clone();
     let capture = state.voice.capture_state();
 
@@ -2878,10 +2991,10 @@ fn spawn_voice_loop(app: tauri::AppHandle, state: &AppState) {
 /// Kept for manual testing and for a future push-to-talk path that supplies
 /// its own level.
 #[tauri::command]
-async fn voice_poll(
+async fn voice_poll<R: tauri::Runtime>(
     level: f32,
     has_speech: bool,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<voice::VoiceStatus> {
     let (status, captured) = state.voice.poll(level, has_speech).await;
@@ -2974,7 +3087,7 @@ async fn voice_tts_status() -> Result<TtsStatus> {
 
 /// Synthesize text to speech using local Piper TTS and return the base64 WAV data URL.
 #[tauri::command]
-async fn voice_speak(text: String, app: tauri::AppHandle) -> Result<String> {
+async fn voice_speak<R: tauri::Runtime>(text: String, app: tauri::AppHandle<R>) -> Result<String> {
     use base64::Engine;
     use tauri::Emitter;
 
@@ -3183,11 +3296,11 @@ async fn get_active_persona(state: State<'_, AppState>) -> Result<persona::Perso
 
 /// Set the active persona and trigger sequential model swap if needed.
 #[tauri::command]
-async fn set_active_persona(
+async fn set_active_persona<R: tauri::Runtime>(
     persona: Option<String>,
     persona_id: Option<String>,
     state: State<'_, AppState>,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
 ) -> Result<persona::PersonaInfo> {
     let target = persona.or(persona_id).unwrap_or_else(|| "general".into());
     let info = {
@@ -3522,9 +3635,9 @@ async fn check_resource_status(
 }
 
 #[tauri::command]
-async fn start_resource_download(
+async fn start_resource_download<R: tauri::Runtime>(
     persona: Option<String>,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<()> {
     let p = persona.unwrap_or_else(|| "general".into());
@@ -3595,7 +3708,7 @@ async fn wait_for_chat_quiet(engine: &Arc<Engine>) {
 /// Read from the settings table so the choice survives a restart, and
 /// clamped into the supported range. A missing or corrupt row falls back
 /// to the default rather than stopping the engine from starting.
-async fn load_context_tokens(app: &tauri::AppHandle) -> u32 {
+async fn load_context_tokens<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> u32 {
     let Some(state) = app.try_state::<AppState>() else {
         return loading::DEFAULT_CONTEXT_TOKENS;
     };
@@ -3617,7 +3730,7 @@ async fn load_context_tokens(app: &tauri::AppHandle) -> u32 {
 /// The answer is cached in the app state: the probe costs a process
 /// launch, and the machine's hardware does not change while Orion is
 /// running.
-async fn probe_gpu_support(app: &tauri::AppHandle) -> loading::GpuSupport {
+async fn probe_gpu_support<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> loading::GpuSupport {
     let Some(state) = app.try_state::<AppState>() else {
         return loading::GpuSupport::None;
     };
@@ -3629,7 +3742,7 @@ async fn probe_gpu_support(app: &tauri::AppHandle) -> loading::GpuSupport {
 }
 
 /// Run `llama-server --list-devices` and read the answer.
-async fn run_gpu_probe(app: &tauri::AppHandle) -> loading::GpuSupport {
+async fn run_gpu_probe<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> loading::GpuSupport {
     // The registry is needed before anything is spawned: an unregistered
     // child is never killed and outlives the app. If there is no registry
     // there is no probe.
@@ -3729,9 +3842,9 @@ async fn run_gpu_probe(app: &tauri::AppHandle) -> loading::GpuSupport {
 
 /// Spawn `llama-server` bound to loopback on an ephemeral port with a random
 /// bearer token, then wait for it to report healthy.
-async fn start_engine(
+async fn start_engine<R: tauri::Runtime>(
     registry: Arc<sidecars::SidecarRegistry>,
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<R>,
     engine: Arc<Engine>,
     models: Arc<ModelManager>,
     tier: Tier,
@@ -3986,6 +4099,168 @@ fn files_from_args(args: &[String]) -> Vec<std::path::PathBuf> {
         return Vec::new();
     }
     presence::assess(&paths, &presence::RealFs).accepted
+}
+
+/// Build the application state on a database of the caller's choosing.
+///
+/// `run()` builds this from the user's own data directory. The
+/// integration tests build it from a temporary one. It is the same
+/// state either way — the same broker, the same executor, the same
+/// browser and desktop managers — so a test exercises the real thing
+/// rather than a stand-in for it.
+pub fn build_app_state(
+    db: Db,
+    data_dir: &std::path::Path,
+    session_id: String,
+    profile: HardwareProfile,
+    tier: Tier,
+    selection: stepdown::TierSelection,
+    stepdown_state: stepdown::StepDownState,
+) -> AppState {
+    let engine = Arc::new(Engine::new());
+    let embed = Arc::new(documents::EmbedService::new());
+    let voice_svc = Arc::new(voice::VoiceService::new());
+    let sidecars = Arc::new(sidecars::SidecarRegistry::new());
+    let db_arc = Arc::new(Mutex::new(db));
+    let workspace_dir = data_dir.join("workspace");
+    let broker = Arc::new(broker::CapabilityBroker::new(db_arc.clone(), workspace_dir));
+    let models_dir = data_dir.join("models");
+    let manager = Arc::new(ModelManager::new(models_dir.clone()).with_registry_file());
+
+    AppState {
+        engine,
+        db: db_arc,
+        session_id: Mutex::new(session_id),
+        profile,
+        models: ModelManager::new(models_dir.clone()).with_registry_file(),
+        active_tier: Mutex::new(tier),
+        embed,
+        sidecars,
+        voice: voice_svc,
+        manager,
+        broker,
+        is_unlocked: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        downloader: Arc::new(downloader::DownloadManager::new(models_dir)),
+        active_loaded_model: Arc::new(tokio::sync::Mutex::new("general".to_string())),
+        browser: Arc::new(browser::BrowserManager::new()),
+        automation: Arc::new(automation::OsAutomationManager::new()),
+        engine_started: Arc::new(tokio::sync::OnceCell::new()),
+        tier_selection: Mutex::new(selection),
+        stepdown_state: Mutex::new(stepdown_state),
+        resident_lock: Arc::new(tokio::sync::Mutex::new(())),
+        gpu_support: Arc::new(tokio::sync::OnceCell::new()),
+    }
+}
+
+/// The application's invoke handler.
+///
+/// The command list is the whole IPC surface of Orion, and it used to
+/// live inside `run()`, where nothing outside the binary could reach it.
+/// That made the application layer untestable: the tests exercised the
+/// managers directly, so a command that was never registered, or one
+/// whose arguments did not match the frontend, could not be caught.
+///
+/// Exposing the handler lets the integration tests drive the real
+/// commands through Tauri's own IPC machinery, against the real
+/// broker, the real executor and the real browser and desktop.
+///
+/// It is generic over the runtime so the same command list serves the
+/// real application (Wry) and the mock runtime the tests use. A second,
+/// hand-written command list in the test would prove nothing: a command
+/// that was never registered would still pass.
+pub fn app_invoke_handler<R: tauri::Runtime>(
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        engine_status,
+        engine_loading_settings,
+        set_engine_context_tokens,
+        send_message,
+        cancel_generation,
+        list_sessions,
+        get_active_session_id,
+        get_session_messages,
+        create_new_session,
+        switch_session,
+        rename_session,
+        delete_session,
+        clear_session_messages,
+        hardware_profile,
+        tier_recommendation,
+        list_models,
+        active_tier,
+        set_active_tier,
+        stepdown_status,
+        set_auto_stepdown,
+        reset_tier_selection,
+        accept_stepdown,
+        dismiss_stepdown,
+        add_documents,
+        library_status,
+        forget_document,
+        preview_retrieval,
+        list_documents,
+        voice_status,
+        voice_start,
+        voice_stop,
+        voice_trigger,
+        voice_poll,
+        voice_tts_status,
+        voice_speak,
+        assess_dropped_files,
+        hotkey_label,
+        broker_audit_log,
+        broker_undo_history,
+        broker_rollback,
+        broker_confirm_ticket,
+        broker_reject_ticket,
+        list_personas,
+        get_active_persona,
+        set_active_persona,
+        get_action_opt_in,
+        set_action_opt_in,
+        get_onboarding_status,
+        complete_onboarding,
+        lock_status,
+        unlock_with_passcode,
+        set_master_lock,
+        remove_master_lock,
+        lock_app_now,
+        active_model_info,
+        check_resource_status,
+        start_resource_download,
+        cancel_resource_download,
+        save_generated_document,
+        list_generated_documents,
+        open_document,
+        show_in_folder,
+        list_inbox_emails,
+        get_inbox_email,
+        triage_inbox_email,
+        draft_email_response,
+        mark_inbox_email_read,
+        delete_inbox_email,
+        sync_user_inbox,
+        import_eml_emails,
+        list_email_accounts,
+        browser_status,
+        browser_navigate,
+        browser_snapshot,
+        browser_click,
+        browser_type,
+        browser_close,
+        browser_last_page,
+        web_search,
+        browse_and_summarize,
+        desktop_snapshot,
+        desktop_launch_app,
+        desktop_click,
+        desktop_type,
+        desktop_hotkey,
+        desktop_focus_window,
+        desktop_close_window,
+        desktop_execute_plan,
+        security_posture
+    ]
 }
 
 pub fn run() {
@@ -4312,95 +4587,7 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
-        .invoke_handler(tauri::generate_handler![
-            engine_status,
-            engine_loading_settings,
-            set_engine_context_tokens,
-            send_message,
-            cancel_generation,
-            list_sessions,
-            get_active_session_id,
-            get_session_messages,
-            create_new_session,
-            switch_session,
-            rename_session,
-            delete_session,
-            clear_session_messages,
-            hardware_profile,
-            tier_recommendation,
-            list_models,
-            active_tier,
-            set_active_tier,
-            stepdown_status,
-            set_auto_stepdown,
-            reset_tier_selection,
-            accept_stepdown,
-            dismiss_stepdown,
-            add_documents,
-            library_status,
-            forget_document,
-            preview_retrieval,
-            list_documents,
-            voice_status,
-            voice_start,
-            voice_stop,
-            voice_trigger,
-            voice_poll,
-            voice_tts_status,
-            voice_speak,
-            assess_dropped_files,
-            hotkey_label,
-            broker_audit_log,
-            broker_undo_history,
-            broker_rollback,
-            broker_confirm_ticket,
-            broker_reject_ticket,
-            list_personas,
-            get_active_persona,
-            set_active_persona,
-            get_action_opt_in,
-            set_action_opt_in,
-            get_onboarding_status,
-            complete_onboarding,
-            lock_status,
-            unlock_with_passcode,
-            set_master_lock,
-            remove_master_lock,
-            lock_app_now,
-            active_model_info,
-            check_resource_status,
-            start_resource_download,
-            cancel_resource_download,
-            save_generated_document,
-            list_generated_documents,
-            open_document,
-            show_in_folder,
-            list_inbox_emails,
-            get_inbox_email,
-            triage_inbox_email,
-            draft_email_response,
-            mark_inbox_email_read,
-            delete_inbox_email,
-            sync_user_inbox,
-            import_eml_emails,
-            list_email_accounts,
-            browser_status,
-            browser_navigate,
-            browser_snapshot,
-            browser_close,
-            browser_last_page,
-            web_search,
-            browse_and_summarize,
-            desktop_snapshot,
-            desktop_launch_app,
-            desktop_click,
-            desktop_type,
-            desktop_hotkey,
-            desktop_focus_window,
-            desktop_close_window,
-            desktop_execute_plan,
-            security_posture
-        ])
+        .invoke_handler(app_invoke_handler())
         .build(tauri::generate_context!())
         .expect("error while building Orion")
         .run(|app, event| {

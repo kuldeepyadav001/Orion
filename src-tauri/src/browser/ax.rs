@@ -51,7 +51,15 @@ pub struct InteractiveRef {
     pub value: Option<String>,
 }
 
-/// Compacts and formats an `AxElement` tree into clean text for prompt injection.
+/// The tree the browser builds.
+///
+/// The nodes come from the browser's own accessibility tree, over the
+/// DevTools Protocol. An earlier version of this file also had a parser
+/// for a flat, HTML-shaped list of nodes — that shape was the old
+/// scraper's invention, not something a browser sends, and it is gone.
+///
+/// Compacts and formats an `AxElement` tree into clean text for prompt
+/// injection.
 pub fn format_ax_tree_to_text(root: &AxElement, indent: usize) -> String {
     let mut out = String::new();
     let spaces = "  ".repeat(indent);
@@ -113,94 +121,6 @@ pub fn collect_interactive_refs(root: &AxElement, out: &mut Vec<InteractiveRef>)
     for child in &root.children {
         collect_interactive_refs(child, out);
     }
-}
-
-/// Helper to parse raw CDP / Playwright accessibility JSON nodes into an Orion `AxSnapshot`.
-pub fn parse_cdp_ax_tree(url: &str, title: &str, raw_nodes: &[serde_json::Value]) -> AxSnapshot {
-    let mut counter = 1usize;
-    let mut root_elements = Vec::new();
-
-    for node in raw_nodes {
-        if let Some(el) = parse_cdp_node(node, &mut counter) {
-            root_elements.push(el);
-        }
-    }
-
-    let root = if root_elements.len() == 1 {
-        root_elements.remove(0)
-    } else {
-        AxElement {
-            ref_id: "e0".into(),
-            role: "root".into(),
-            name: title.to_string(),
-            value: None,
-            level: None,
-            disabled: false,
-            focused: false,
-            children: root_elements,
-        }
-    };
-
-    let mut interactive = Vec::new();
-    collect_interactive_refs(&root, &mut interactive);
-
-    let tree_text = format!(
-        "[Page Title: {} | URL: {}]\n{}\n",
-        title,
-        url,
-        format_ax_tree_to_text(&root, 0)
-    );
-
-    AxSnapshot {
-        url: url.to_string(),
-        title: title.to_string(),
-        interactive_refs: interactive,
-        semantic_tree_text: tree_text,
-    }
-}
-
-fn parse_cdp_node(node: &serde_json::Value, counter: &mut usize) -> Option<AxElement> {
-    let role = node["role"]["value"]
-        .as_str()
-        .unwrap_or("generic")
-        .to_string();
-    let name = node["name"]["value"].as_str().unwrap_or("").to_string();
-    let value = node["value"]["value"].as_str().map(|s| s.to_string());
-
-    // Skip ignorable generic containers with no name and no interactive role
-    let is_ignorable =
-        (role == "generic" || role == "none" || role == "StaticText") && name.trim().is_empty();
-
-    let mut children = Vec::new();
-    if let Some(child_ids) = node["childIds"].as_array() {
-        // Child IDs can be joined if full graph is passed
-        let _ = child_ids;
-    }
-    if let Some(child_nodes) = node["children"].as_array() {
-        for c in child_nodes {
-            if let Some(parsed_child) = parse_cdp_node(c, counter) {
-                children.push(parsed_child);
-            }
-        }
-    }
-
-    if is_ignorable && children.is_empty() {
-        return None;
-    }
-
-    let ref_id = format!("e{}", *counter);
-    *counter += 1;
-
-    Some(AxElement {
-        ref_id,
-        role,
-        name,
-        value,
-        level: None,
-        disabled: false,
-        focused: false,
-        children,
-    })
 }
 
 #[cfg(test)]

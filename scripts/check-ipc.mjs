@@ -104,10 +104,15 @@ for (const file of rsFiles) {
   let m;
   while ((m = re.exec(src)) !== null) {
     const after = src.slice(m.index, m.index + 400);
-    const fnMatch = after.match(/\b(?:pub\s+)?(?:async\s+)?fn\s+([a-z_0-9]+)\s*\(/);
+    // A command may be generic over the runtime — the ones that take an
+    // application handle have to be — so the signature is matched with
+    // the generic parameters in between.
+    const fnMatch = after.match(
+      /\b(?:pub\s+)?(?:async\s+)?fn\s+([a-z_0-9]+)\s*(?:<[^<>]*>)?\s*\(/
+    );
     if (!fnMatch) continue;
     const name = fnMatch[1];
-    const parenAt = m.index + fnMatch.index + fnMatch[0].indexOf("(");
+    const parenAt = m.index + fnMatch.index + fnMatch[0].lastIndexOf("(");
     const close = matchParen(src, parenAt);
     if (close < 0) continue;
     const raw = src.slice(parenAt + 1, close);

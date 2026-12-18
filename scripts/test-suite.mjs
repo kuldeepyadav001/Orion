@@ -866,9 +866,11 @@ async function runTests() {
   // pass through the gate, or appear in DOES_NOT_ACT with a reason. A new
   // command that is neither fails the suite, so nothing can be forgotten.
   const registered = [
-    ...actionsLib.matchAll(
-      /\.invoke_handler\(tauri::generate_handler!\[([\s\S]*?)\]\)/g
-    ),
+    // The handler list lives in `app_invoke_handler()` rather than inline
+    // in `run()`, so that the integration tests can drive the same
+    // command list through Tauri's mock runtime. The list itself is
+    // still a `generate_handler![...]` in lib.rs.
+    ...actionsLib.matchAll(/tauri::generate_handler!\[([\s\S]*?)\]/g),
   ]
     .flatMap((m) => m[1].split(","))
     .map((s) => s.trim())
@@ -972,10 +974,13 @@ async function runTests() {
 
   const ungated = [];
   for (const cmd of registered) {
-    const start = actionsLib.indexOf(`async fn ${cmd}(`);
+    // A command may be generic over the runtime — the ones that take an
+    // application handle have to be — so the signature is matched with a
+    // character class rather than a literal bracket.
+    const start = actionsLib.search(new RegExp(`async fn ${cmd}[<(]`));
     if (start === -1) continue;
     const body = actionsLib.slice(start);
-    const next = body.slice(1).search(/\n#\[tauri::command\]|\nasync fn \w+\(/);
+    const next = body.slice(1).search(/\n#\[tauri::command\]|\nasync fn \w+[(<]/);
     const scoped = next === -1 ? body : body.slice(0, next + 1);
     if (!/require_action_opt_in\(&state, "[a-z_]+"\)\.await\?/.test(scoped)) {
       ungated.push(cmd);
@@ -1015,6 +1020,8 @@ async function runTests() {
     "desktop_execute_plan",
     "browser_navigate",
     "browser_snapshot",
+    "browser_click",
+    "browser_type",
     "browse_and_summarize",
     "web_search",
     "save_generated_document",
@@ -1025,7 +1032,10 @@ async function runTests() {
     "draft_email_response",
   ];
   for (const cmd of gatedCommands) {
-    const fnBody = actionsLib.slice(actionsLib.indexOf(`async fn ${cmd}(`));
+    // A command may be generic over the runtime — the ones that take an
+    // application handle have to be — so the signature is matched with a
+    // character class rather than a literal bracket.
+    const fnBody = actionsLib.slice(actionsLib.search(new RegExp(`async fn ${cmd}[<(]`)));
     const before = fnBody.slice(0, fnBody.indexOf("\n}\n"));
     assert(
       /require_action_opt_in\(&state, "[a-z_]+"\)\.await\?/.test(before),
@@ -1519,6 +1529,130 @@ async function runTests() {
     /pub async fn open_folder/.test(foldersDriverRs) &&
       !/open_folder.*Command::new\("sh"/.test(foldersDriverRs),
     "A folder is opened without a shell"
+  );
+
+  // ------------------------------------------------------------
+  // SUITE 14: THE APPLICATION LAYER ACTS ON WHAT IT REALLY SAW
+  // ------------------------------------------------------------
+  console.log("\n▶ SUITE 14: The Application Layer Acts On What It Really Saw");
+
+  const browserJsx = readFileSync(resolve(root, "src/BrowserStudio.jsx"), "utf-8");
+  const desktopJsx = readFileSync(
+    resolve(root, "src/DesktopAutomationStudio.jsx"),
+    "utf-8"
+  );
+  const tierRs2 = readFileSync(
+    resolve(root, "src-tauri/src/broker/tier.rs"),
+    "utf-8"
+  );
+  const browserModRs = readFileSync(
+    resolve(root, "src-tauri/src/browser/mod.rs"),
+    "utf-8"
+  );
+  const appCommandsTestRs = readFileSync(
+    resolve(root, "src-tauri/tests/phase3_app_commands.rs"),
+    "utf-8"
+  );
+
+  // --- The browser panel shows only what the browser really returned.
+  assert(
+    !/PRESET_PAGES/.test(browserJsx) &&
+      !/Current Price: \u20b9/.test(browserJsx),
+    "The browser panel holds no sample page"
+  );
+  assert(
+    /No page loaded/.test(browserJsx) &&
+      /Nothing has been loaded yet/.test(browserJsx),
+    "The browser panel says plainly that no page has been loaded"
+  );
+  assert(
+    /browser_last_page/.test(browserJsx) &&
+      /browser_navigate/.test(browserJsx),
+    "The browser panel reads the page from the backend, never from itself"
+  );
+
+  // --- The page's elements are pressed by reference, through the broker.
+  assert(
+    /invoke\("browser_click"/.test(browserJsx) &&
+      /elementRef: element\.ref_id/.test(browserJsx),
+    "The browser panel presses a page element by its reference"
+  );
+  assert(
+    /invoke\("browser_type"/.test(browserJsx) &&
+      /text: typeText/.test(browserJsx),
+    "The browser panel types into a page element"
+  );
+  assert(
+    /interactive_refs/.test(browserJsx),
+    "The browser panel lists the elements the page's own tree named"
+  );
+  // The references are internal: they are sent to the backend and are
+  // never rendered.
+  assert(
+    /withoutReferences/.test(browserJsx) &&
+      /function withoutReferences/.test(browserJsx) &&
+      /replace\(\/\\\[ref:/.test(browserJsx),
+    "The browser panel does not print internal reference labels"
+  );
+
+  // --- The desktop panel presses a control by reference, with no
+  //     coordinates at all.
+  assert(
+    /invoke\("desktop_click"/.test(desktopJsx) &&
+      /elementRef: element\.ref_id/.test(desktopJsx),
+    "The desktop panel presses a control by its reference"
+  );
+  assert(
+    !/elementRef:[^}]*\bx:/s.test(desktopJsx) &&
+      !/elementRef:[^}]*\by:/s.test(desktopJsx),
+    "The desktop panel never sends coordinates with a reference"
+  );
+  assert(
+    /interactive_refs/.test(desktopJsx),
+    "The desktop panel lists the controls the accessibility tree named"
+  );
+
+  // --- The confirmation prompt names the element, not the handle.
+  assert(
+    /pub fn element_name/.test(tierRs2) &&
+      /element_name\(label, "an element on the page"\)/.test(tierRs2),
+    "The broker names an element for the user instead of printing its reference"
+  );
+  assert(
+    !/Allow browser to click element/.test(tierRs2) &&
+      !/Allow \{which\} mouse click on desktop element/.test(tierRs2),
+    "No confirmation prompt prints an internal reference"
+  );
+
+  // --- A page that changed is read again.
+  assert(
+    /async fn refresh_page/.test(browserModRs) &&
+      /self\.refresh_page\(\)\.await/.test(browserModRs),
+    "The browser re-reads the page after an action changed it"
+  );
+
+  // --- The application layer is exercised through Tauri's own IPC.
+  assert(
+    /pub fn app_invoke_handler/.test(actionsLib) &&
+      /generate_handler!/.test(actionsLib),
+    "The application's command list is reachable from outside the binary"
+  );
+  assert(
+    /orion_lib::app_invoke_handler\(\)/.test(appCommandsTestRs) &&
+      /get_ipc_response/.test(appCommandsTestRs),
+    "The integration tests drive the real commands through Tauri's IPC"
+  );
+  assert(
+    /a_desktop_click_on_an_unknown_reference_fails_instead_of_clicking_something_else/.test(
+      appCommandsTestRs
+    ),
+    "A reference that resolves to nothing is an error, not a click elsewhere"
+  );
+  assert(
+    /the_confirmation_prompt_does_not_print_an_internal_reference/.test(
+      appCommandsTestRs
+    ),
+    "The confirmation prompt is checked for leaked references"
   );
 
   // ------------------------------------------------------------

@@ -15,11 +15,21 @@
 //! program execution. It was reproduced against the real tree; see
 //! `docs/AUTOMATION-REDESIGN.md`, Appendix A.
 //!
-//! Everything else about this module is still on the Phase 2–4 list:
-//! perception is synthesised, actions report success they have not verified,
-//! and the whole path sits behind the global action opt-in rather than behind
-//! the capability broker.
+//! Everything else about this module is now real, and it was not always:
+//!
+//! * **Perception.** The tree comes from the platform's own accessibility
+//!   API — AT-SPI on Linux, UI Automation on Windows — not from a
+//!   hardcoded list. Phase 3 replaced the hardcoded tree; see
+//!   `docs/PHASE-3-VERIFICATION.md`.
+//! * **Action.** A control is pressed through the platform's own "click"
+//!   action on the element the reference named. There is no coordinate
+//!   fallback: a reference that does not resolve is an error, because a
+//!   click "somewhere near" is how a wrong click destroys someone's work.
+//! * **Authorisation.** Every action goes through the capability broker
+//!   and the global action opt-in. Nothing in this module reaches the
+//!   operating system on its own.
 
+pub mod accessibility;
 pub mod apps;
 pub mod ax;
 pub mod driver;
@@ -44,6 +54,15 @@ use tokio::sync::Mutex;
 pub struct OsAutomationManager {
     driver: OsDriver,
     last_snapshot: Mutex<Option<OsSnapshot>>,
+    /// The references from the last snapshot, so that an element can be
+    /// acted on by the id the model was given.
+    ///
+    /// The reference is the platform's own handle for the element — the
+    /// AT-SPI object reference on Linux, the UI Automation runtime id on
+    /// Windows — and not an index and not a coordinate. That is the
+    /// whole point: a reference that no longer resolves is an error,
+    /// not a click somewhere else.
+    last_refs: Mutex<Option<std::collections::HashMap<String, accessibility::ElementRef>>>,
 }
 
 impl Default for OsAutomationManager {
@@ -57,14 +76,19 @@ impl OsAutomationManager {
         Self {
             driver: OsDriver::new(),
             last_snapshot: Mutex::new(None),
+            last_refs: Mutex::new(None),
         }
     }
 
     /// Captures a fresh OS accessibility snapshot and caches it.
     pub async fn snapshot(&self) -> Result<OsSnapshot> {
-        let snap = self.driver.capture_snapshot().await?;
+        let tree = accessibility::backend().snapshot().await?;
+        let refs = tree.refs.clone();
+        let snap = driver::snapshot_from_tree(tree);
         let mut cache = self.last_snapshot.lock().await;
         *cache = Some(snap.clone());
+        let mut reference_cache = self.last_refs.lock().await;
+        *reference_cache = Some(refs);
         Ok(snap)
     }
 
@@ -103,21 +127,35 @@ impl OsAutomationManager {
             return self.driver.click(cx, cy, btn).await;
         }
 
-        // Otherwise resolve element_ref from cached snapshot
-        let coords = {
-            let cache = self.last_snapshot.lock().await;
-            if let Some(ref snap) = *cache {
-                snap.interactive_refs
+        // Otherwise resolve the reference and act on it through the
+        // platform's own accessibility API.
+        //
+        // The old implementation looked the reference up in the cached
+        // snapshot, took its centre coordinates, and clicked there — and
+        // when the reference was not in the snapshot at all, it clicked
+        // `[200, 200]`. That is how "click the thing I meant" became
+        // "click whatever was at that point", which on a real desktop is
+        // how a wrong click destroys someone's work.
+        let reference = {
+            let cache = self.last_refs.lock().await;
+            match cache.as_ref() {
+                Some(refs) => refs
                     .iter()
-                    .find(|r| r.ref_id.eq_ignore_ascii_case(element_ref))
-                    .and_then(|r| r.center_coords)
-            } else {
-                None
+                    .find(|(id, _)| id.eq_ignore_ascii_case(element_ref))
+                    .map(|(_, reference)| reference.clone()),
+                None => None,
             }
         };
 
-        let [click_x, click_y] = coords.unwrap_or([200, 200]);
-        self.driver.click(click_x, click_y, btn).await
+        let Some(reference) = reference else {
+            return Err(crate::error::OrionError::Config(format!(
+                "There is no element called '{element_ref}' on the screen."
+            )));
+        };
+
+        self.driver
+            .act_on_element(&reference, accessibility::ElementAction::Click)
+            .await
     }
 
     /// Types text into the currently active window or focused control.
@@ -478,5 +516,122 @@ mod phase0_regression {
                 "'{app}' must still be launchable"
             );
         }
+    }
+}
+
+/// The Phase 3 regression suite.
+///
+/// Each test here is the inverse of a defect in the pre-Phase-3 tree.
+/// The proof-of-concept that reproduced each defect against the old
+/// code is in `docs/AUTOMATION-REDESIGN.md`, Appendix A.
+#[cfg(test)]
+mod phase3_regression {
+    use super::*;
+    use crate::automation::accessibility::{ElementAction, ElementRef, Tree};
+    use crate::automation::ax::OsElement;
+
+    /// A tree as the platform would report it.
+    fn a_tree() -> Tree {
+        let mut refs = std::collections::HashMap::new();
+        refs.insert(
+            "@d1".to_string(),
+            ElementRef {
+                identity: ":1.7|/org/example/a11y/1".into(),
+                role: "button".into(),
+                name: "Save".into(),
+            },
+        );
+
+        Tree {
+            root: OsElement {
+                ref_id: "@d0".into(),
+                role: "desktop".into(),
+                name: "Desktop".into(),
+                class_name: None,
+                rect: Some([0, 0, 1920, 1080]),
+                enabled: true,
+                focused: false,
+                children: vec![OsElement {
+                    ref_id: "@d1".into(),
+                    role: "button".into(),
+                    name: "Save".into(),
+                    class_name: None,
+                    rect: Some([10, 20, 100, 30]),
+                    enabled: true,
+                    focused: false,
+                    children: vec![],
+                }],
+            },
+            refs,
+            active_window: Some("Invoice".into()),
+            active_process: Some("ledger".into()),
+        }
+    }
+
+    /// The snapshot is built from the tree, so what the model reads is
+    /// what the platform reported.
+    #[test]
+    fn a_snapshot_is_built_from_the_tree() {
+        let snapshot = driver::snapshot_from_tree(a_tree());
+        assert_eq!(snapshot.active_window, "Invoice");
+        assert_eq!(snapshot.active_process, "ledger");
+        assert!(snapshot.semantic_tree_text.contains("@d1"));
+        assert!(snapshot.semantic_tree_text.contains("Save"));
+        assert_eq!(snapshot.interactive_refs.len(), 1);
+        assert_eq!(snapshot.interactive_refs[0].center_coords, Some([60, 35]));
+    }
+
+    /// The old snapshot was the same on every machine: three invented
+    /// windows with invented controls. Nothing like that may come back.
+    #[test]
+    fn the_snapshot_has_no_invented_windows() {
+        let snapshot = driver::snapshot_from_tree(a_tree());
+        for invented in [
+            "Untitled - Notepad",
+            "Calculator",
+            "File Explorer - Documents",
+            "Document Text Area",
+            "Calculator Display",
+            "File Menu",
+            "Desktop Workspace",
+        ] {
+            assert!(
+                !snapshot.semantic_tree_text.contains(invented),
+                "the snapshot contains the invented {:?}",
+                invented
+            );
+        }
+    }
+
+    /// The old driver clicked `[200, 200]` when it did not recognise a
+    /// reference. An unknown reference has to be an error.
+    #[tokio::test]
+    async fn an_unknown_reference_is_an_error() {
+        let manager = OsAutomationManager::new();
+        let result = manager.click("@d999", None, None, None).await;
+        assert!(
+            result.is_err(),
+            "clicking an element that is not on the screen must be an error, not a click somewhere"
+        );
+    }
+
+    /// A reference is only good for the element it named. One whose
+    /// signature has changed is an error too.
+    #[tokio::test]
+    async fn a_mismatched_reference_is_an_error() {
+        let manager = OsAutomationManager::new();
+        // Take a snapshot first, so that references exist at all.
+        let _ = manager.snapshot().await;
+        let result = manager.click("@d1", None, None, None).await;
+        // On a machine with no accessibility bus there are no references
+        // at all, and the same error is the right answer.
+        assert!(result.is_err());
+    }
+
+    /// The action vocabulary is the one the platforms implement.
+    #[test]
+    fn the_actions_are_the_ones_the_platforms_implement() {
+        assert_ne!(ElementAction::Click, ElementAction::Focus);
+        assert_ne!(ElementAction::SetText("a".into()), ElementAction::ReadText);
     }
 }

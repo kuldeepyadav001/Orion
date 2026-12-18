@@ -9,6 +9,7 @@
 //! 4. Capability Broker Gating: Navigation and web actions logged in SQLite `audit_log` (T2).
 
 pub mod ax;
+pub mod cdp;
 pub mod driver;
 
 use serde::{Deserialize, Serialize};
@@ -92,8 +93,57 @@ impl BrowserManager {
     }
 
     /// Retrieve the current Accessibility tree snapshot.
+    ///
+    /// The page is not fetched again — the browser already has it, and
+    /// its tree is read from the browser. The result is cached, so the
+    /// panel can show the page again without another read.
     pub async fn snapshot(&self) -> Result<AxSnapshot> {
-        self.driver.current_snapshot().await
+        let snapshot = self.driver.current_snapshot().await?;
+        *self.last_snapshot.lock().await = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    /// Press an element on the page the browser is showing.
+    ///
+    /// The reference is one the browser's own accessibility tree gave,
+    /// and it is resolved against the browser's DOM, so the thing
+    /// pressed is the thing the reference named.
+    ///
+    /// The page is read again afterwards. A click usually changes what
+    /// is on the screen, and a panel that still showed the old page
+    /// would be showing the user something that is no longer there.
+    /// The read is of the page the browser already has, so it makes no
+    /// request; if it fails, the click still stands.
+    pub async fn click(&self, element_ref: &str) -> Result<String> {
+        let result = self.driver.click(element_ref).await;
+        if result.is_ok() {
+            self.refresh_page().await;
+        }
+        result
+    }
+
+    /// Type into an element on the page the browser is showing.
+    ///
+    /// The page is read again afterwards, for the same reason a click
+    /// re-reads it: what the user sees afterwards is what the panel
+    /// must show.
+    pub async fn type_text(&self, element_ref: &str, text: &str) -> Result<String> {
+        let result = self.driver.type_text(element_ref, text).await;
+        if result.is_ok() {
+            self.refresh_page().await;
+        }
+        result
+    }
+
+    /// Re-read the page the browser is showing, and cache it.
+    ///
+    /// A failure here is not fatal: the action that triggered it has
+    /// already happened, and the panel can show the previous page until
+    /// the next read succeeds.
+    async fn refresh_page(&self) {
+        if let Ok(snapshot) = self.driver.current_snapshot().await {
+            *self.last_snapshot.lock().await = Some(snapshot);
+        }
     }
 
     /// Close active session.

@@ -114,6 +114,7 @@ async fn execute_single(
             x,
             y,
             button,
+            ..
         } => manager.click(element_ref, *x, *y, button.as_deref()).await,
 
         ActionKind::DesktopType { text } => manager.type_text(text).await,
@@ -137,6 +138,12 @@ async fn execute_single(
             let snap = browser.snapshot().await?;
             Ok(format!("Read the browser page '{}'", snap.title))
         }
+
+        ActionKind::BrowserClick { element_ref, .. } => browser.click(element_ref).await,
+
+        ActionKind::BrowserType {
+            element_ref, text, ..
+        } => browser.type_text(element_ref, text).await,
 
         ActionKind::BrowserClose => {
             browser.close().await?;

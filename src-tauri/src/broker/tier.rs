@@ -96,9 +96,23 @@ pub enum ActionKind {
     /// Extract accessibility DOM snapshot or text from active browser page (M8).
     BrowserSnapshot,
     /// Click an element in the browser accessibility tree by ref (M8).
-    BrowserClick { element_ref: String },
+    ///
+    /// `label` is the element's accessible name, when the caller knows it.
+    /// It exists so the confirmation prompt can say *what* is being
+    /// clicked instead of printing an internal reference such as `e12`.
+    /// The reference itself stays internal.
+    BrowserClick {
+        element_ref: String,
+        #[serde(default)]
+        label: Option<String>,
+    },
     /// Type text into an input in the browser accessibility tree (M8).
-    BrowserType { element_ref: String, text: String },
+    BrowserType {
+        element_ref: String,
+        text: String,
+        #[serde(default)]
+        label: Option<String>,
+    },
     /// Close the headless browser session (M8).
     BrowserClose,
 
@@ -113,6 +127,9 @@ pub enum ActionKind {
         y: Option<i32>,
         /// Which mouse button to use: `left`, `right` or `middle`.
         button: Option<String>,
+        /// The element's accessible name, when the caller knows it.
+        #[serde(default)]
+        label: Option<String>,
     },
     /// Type text into an OS UI element or active window (M9).
     DesktopType { text: String },
@@ -166,6 +183,19 @@ pub enum CapabilityStep {
     BrowserNavigate { url: String },
     /// Read the page the browser is showing.
     BrowserSnapshot,
+    /// Press an element in the page the browser is showing.
+    BrowserClick {
+        element_ref: String,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    /// Type into an element in the page the browser is showing.
+    BrowserType {
+        element_ref: String,
+        text: String,
+        #[serde(default)]
+        label: Option<String>,
+    },
     /// Close the browser session.
     BrowserClose,
 }
@@ -177,6 +207,19 @@ impl CapabilityStep {
             Self::Desktop(step) => step.to_action_kind(),
             Self::BrowserNavigate { url } => ActionKind::BrowserNavigate { url: url.clone() },
             Self::BrowserSnapshot => ActionKind::BrowserSnapshot,
+            Self::BrowserClick { element_ref, label } => ActionKind::BrowserClick {
+                element_ref: element_ref.clone(),
+                label: label.clone(),
+            },
+            Self::BrowserType {
+                element_ref,
+                text,
+                label,
+            } => ActionKind::BrowserType {
+                element_ref: element_ref.clone(),
+                text: text.clone(),
+                label: label.clone(),
+            },
             Self::BrowserClose => ActionKind::BrowserClose,
         }
     }
@@ -187,8 +230,32 @@ impl CapabilityStep {
             Self::Desktop(step) => step.describe(),
             Self::BrowserNavigate { url } => format!("open '{url}' in the browser"),
             Self::BrowserSnapshot => "read the current browser page".to_string(),
+            Self::BrowserClick { label, .. } => {
+                format!(
+                    "click {}",
+                    element_name(label, "an element on the browser page")
+                )
+            }
+            Self::BrowserType { text, label, .. } => format!(
+                "type '{}' into {}",
+                summarise(text),
+                element_name(label, "an element on the browser page")
+            ),
             Self::BrowserClose => "close the browser session".to_string(),
         }
+    }
+}
+
+/// How an element is named to a person.
+///
+/// A reference such as `@d3` or `e12` is an internal handle. Orion's rules
+/// say those never reach the user, so a prompt names the element by its
+/// accessible label when the caller knows one, and says "an element" when
+/// it does not. Either way the reference stays inside Orion.
+pub fn element_name(label: &Option<String>, fallback: &str) -> String {
+    match label {
+        Some(name) if !name.trim().is_empty() => format!("'{}'", name.trim()),
+        _ => fallback.to_string(),
     }
 }
 
@@ -214,6 +281,9 @@ pub enum DesktopActionStep {
         element_ref: Option<String>,
         x: Option<i32>,
         y: Option<i32>,
+        /// The element's accessible name, when the caller knows it.
+        #[serde(default)]
+        label: Option<String>,
     },
     /// Wait a fixed number of milliseconds.
     Wait { ms: u64 },
@@ -238,11 +308,17 @@ impl DesktopActionStep {
             },
             Self::Type { text } => ActionKind::DesktopType { text: text.clone() },
             Self::Hotkey { keys } => ActionKind::DesktopHotkey { keys: keys.clone() },
-            Self::Click { element_ref, x, y } => ActionKind::DesktopClick {
+            Self::Click {
+                element_ref,
+                x,
+                y,
+                label,
+            } => ActionKind::DesktopClick {
                 element_ref: element_ref.clone().unwrap_or_default(),
                 x: *x,
                 y: *y,
                 button: None,
+                label: label.clone(),
             },
             Self::Wait { ms } => ActionKind::DesktopWait { ms: *ms },
             Self::Close { target } => ActionKind::DesktopCloseWindow {
@@ -259,14 +335,8 @@ impl DesktopActionStep {
             Self::Focus { target } => format!("bring '{target}' to the front"),
             Self::Type { text } => format!("type '{}'", summarise(text)),
             Self::Hotkey { keys } => format!("press {}", keys.join("+")),
-            Self::Click { element_ref, x, y } => {
-                let reference = element_ref
-                    .clone()
-                    .unwrap_or_else(|| "the target".to_string());
-                match (x, y) {
-                    (Some(cx), Some(cy)) => format!("click {reference} at ({cx}, {cy})"),
-                    _ => format!("click {reference}"),
-                }
+            Self::Click { label, .. } => {
+                format!("click {}", element_name(label, "a desktop element"))
             }
             Self::Wait { ms } => format!("wait {ms}ms"),
             Self::Close { target } => format!("close '{target}'"),
@@ -307,8 +377,12 @@ impl ActionKind {
             | Self::AccessSystemPath { target } => target.clone(),
             Self::BrowserNavigate { url } => format!("navigate: {url}"),
             Self::BrowserSnapshot => "browser_snapshot".to_string(),
-            Self::BrowserClick { element_ref } => format!("click: {element_ref}"),
-            Self::BrowserType { element_ref, text } => format!("type: {element_ref} ('{text}')"),
+            Self::BrowserClick { element_ref, .. } => format!("click: {element_ref}"),
+            Self::BrowserType {
+                element_ref, text, ..
+            } => {
+                format!("type: {element_ref} ('{text}')")
+            }
             Self::BrowserClose => "browser_close".to_string(),
             Self::DesktopSnapshot => "desktop_snapshot".to_string(),
             Self::DesktopLaunchApp { app_name } => format!("launch: {app_name}"),
@@ -317,6 +391,7 @@ impl ActionKind {
                 x,
                 y,
                 button,
+                ..
             } => {
                 let which = button.as_deref().unwrap_or("left");
                 if let (Some(cx), Some(cy)) = (x, y) {
@@ -414,22 +489,28 @@ impl ActionKind {
             Self::BrowserNavigate { url } => {
                 format!("Allow sandboxed browser to navigate to '{url}'?")
             }
-            Self::BrowserClick { element_ref } => {
-                format!("Allow browser to click element '{element_ref}'?")
+            Self::BrowserClick { label, .. } => {
+                format!(
+                    "Allow the browser to click {}?",
+                    element_name(label, "an element on the page")
+                )
             }
-            Self::BrowserType { element_ref, text } => {
-                format!("Allow browser to enter '{text}' into '{element_ref}'?")
+            Self::BrowserType { text, label, .. } => {
+                format!(
+                    "Allow the browser to type '{}' into {}?",
+                    summarise(text),
+                    element_name(label, "an element on the page")
+                )
             }
             Self::DesktopLaunchApp { app_name } => {
                 format!("Allow launching application '{app_name}' on desktop?")
             }
-            Self::DesktopClick {
-                element_ref,
-                button,
-                ..
-            } => {
+            Self::DesktopClick { button, label, .. } => {
                 let which = button.as_deref().unwrap_or("left");
-                format!("Allow {which} mouse click on desktop element '{element_ref}'?")
+                format!(
+                    "Allow a {which} mouse click on {}?",
+                    element_name(label, "a desktop element")
+                )
             }
             Self::DesktopType { .. } => {
                 "Allow entering text into the active desktop window?".to_string()

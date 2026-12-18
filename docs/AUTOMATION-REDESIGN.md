@@ -514,6 +514,100 @@ works" gets answered by the model; `10 + 5 * 2` = 20.
 
 ---
 
+## 8. How we'll know it works
+
+The 8 proof-of-concept tests become permanent tests that **fail on today's code**.
+
+| # | Test | Asserts | Phase | State |
+|---|---|---|---|---|
+| 1 | `arbitrary_program_is_never_executed` | "open touch …" is refused, no file appears | 0 | done |
+| 2 | `chat_path_cannot_execute_a_payload` | A payload in a normal sentence does nothing | 0 | done |
+| 3 | `benign_mentions_are_not_actions` | The 10 ordinary sentences cause zero actions | 2 | done |
+| 4 | `unknown_app_is_refused_with_a_reason` | The allowlist replaces the length cap | 0 | done |
+| 5 | `unknown_element_ref_is_an_error` | No `[200, 200]` fallback | 3 | |
+| 6 | `close_does_not_pattern_kill` | Closing "x" doesn't kill unrelated processes | 4 | |
+| 7 | `arithmetic_respects_precedence` | `10 + 5 * 2` → 20 | 2 | done |
+| 8 | `a_question_is_never_hijacked` | "explain how a calculator works" reaches the model | 2 | done |
+
+Tests 1, 2 and 4 live in `src-tauri/src/automation/mod.rs` as
+`mod phase0_regression`, inverted from the proof-of-concept code in Appendix A.
+Tests 3, 7 and 8 live in `src-tauri/src/intent/` — the deterministic part in
+`intent/decide.rs`, the arithmetic in `automation/math.rs`, and the live
+sweep against a real model in `src-tauri/tests/phase2_intent.rs`. The
+remaining tests are added as their phases land.
+
+**Plus new checks for the new work:**
+
+**Permissions**
+- Actions off → every desktop action refused, including multi-step plans.
+- Destructive action → asks first; confirming runs it once; confirming twice does nothing.
+- Never confirmed → nothing happens.
+- Blocked action → refused and logged.
+- Content from a web page or document → refused.
+
+**Voice**
+- Mic open, no wake word, someone talking → nothing happens.
+- Unclear sentence → asks, doesn't act.
+- Spoken destructive command → always confirms.
+- Typed vs spoken → same record apart from the source.
+
+**Per platform**
+- Windows: real window tree; typing `1+1` gives `1+1`; typing `$(whoami)` gives those
+  characters.
+- Linux/macOS: missing tool → honest error, not fake success.
+- Anywhere: two different desktops give two different snapshots.
+
+**How we'll test it:** every platform implements the same interface, so the same tests
+run headless in CI against a fake desktop, and on a real machine against the real
+thing. CI also gets a check that fails if `cmd /C`, `sh -c`, `pkill -f`, or a
+user-supplied string inside a shell command ever reappears in the code.
+
+**Existing gates must stay green:** formatting, clippy with `-D warnings`, 640 Rust
+tests, 147 JS tests, lint, IPC contract, frontend build, dependency audit.
+
+---
+
+## 9. Decisions
+
+### Confirmed by the product owner — 2026-09-21
+
+| # | Decision | Outcome |
+|---|---|---|
+| **1** | **Wake word, or push-to-talk?** | **Push-to-talk first.** A wake word is a separate, later project. |
+| **2** | **Which platforms?** | **Windows and Linux first.** macOS is added only if it turns out to be straightforward; it is not promised. |
+| **3** | **Does a spoken destructive command need confirmation?** | **Yes — always**, from any source. |
+| **4** | **Are multi-step commands allowed?** | **Yes**, but every step is checked and approved separately. |
+| **5** | **Should desktop control have its own on/off switch?** | **Yes** — separate from "allow web search". |
+| **6** | **What's good enough?** | Right action ≥ 95% on a fixed command list, and **zero** wrong actions on ordinary sentences. |
+
+### Additional capabilities added to the plan
+
+| # | Requirement | Where it lands | Notes |
+|---|---|---|---|
+| **A** | **"Open the browser and search for X" should work.** | Phase 2 (intent) + Phase 3 (a real browser) | Today the "browser" is an HTTP scrape that launches nothing, so there is no browser to open and no search box to type into. Both halves have to be built: a genuine browser process, and an intent that maps "open the browser and search for X" onto *launch browser* → *navigate to the search URL*. The search itself should go to a URL, not be typed into a page — no keystrokes, no screen scraping. |
+| **B** | **Semantic matching, not just keywords.** | Phase 2 | The embedding model is already in the tree (`rag/embed.rs`, `bge-small-en-v1.5`). Intent matching should use it, so "let me jot something down" resolves to the notes intent without a keyword rule. Embedding similarity decides *whether* something is a command; the model then fills in the slots. A confidence floor below which nothing happens is part of this. |
+| **C** | **Tool calling for capabilities.** | Phase 1 + Phase 2 | The model should be able to emit a structured tool call for a capability, the same way it will emit an `Intent`. That call goes through the permission check like every other action. This is the shape Phase 1's `ActionKind` machinery is already built for — the model produces a typed value, the broker decides. |
+
+---
+
+## 10. Platform commitment
+
+The platform decision (**Windows and Linux first**) changes what the tree looks like in
+Phase 3. Rather than three half-implementations, the plan is:
+
+| Platform | Phase 3 scope | Backend |
+|---|---|---|
+| **Windows** | Full — real tree, real geometry, real actions | UI Automation (UI Automation clients) |
+| **Linux** | Full — real tree via AT-SPI; synthetic input via `xdotool`, which becomes a **declared, detected** dependency | AT-SPI over `zbus` |
+| **macOS** | **Deferred.** The backend trait exists, so it can be added without touching the rest. Until then Orion reports honestly that it cannot see the screen on macOS. | AX API (later) |
+
+"Deferred" is the honest word, not "supported". The macOS branch of the current driver
+is a copy of the Linux one and calls `xdotool`, which cannot exist on macOS — so it
+never worked and nothing is lost by not pretending otherwise.
+
+
+---
+
 ## 11. Phase 2 — what was built, and what was measured
 
 This section was added when Phase 2 landed. It is the honest record: what
@@ -876,6 +970,8 @@ open and swaps in the next step.
 **Done when:** a real Notepad window gives a real tree; two different desktops give two
 different snapshots; an unknown button is an error.
 
+**State: done.** See §12 for what was built and what was measured.
+
 ### Phase 4 — Make the actions honest
 
 - No shell commands. Pass arguments as arguments.
@@ -919,97 +1015,221 @@ Phase 6  One place to see it all
 
 ---
 
-## 8. How we'll know it works
-
-The 8 proof-of-concept tests become permanent tests that **fail on today's code**.
-
-| # | Test | Asserts | Phase | State |
-|---|---|---|---|---|
-| 1 | `arbitrary_program_is_never_executed` | "open touch …" is refused, no file appears | 0 | done |
-| 2 | `chat_path_cannot_execute_a_payload` | A payload in a normal sentence does nothing | 0 | done |
-| 3 | `benign_mentions_are_not_actions` | The 10 ordinary sentences cause zero actions | 2 | done |
-| 4 | `unknown_app_is_refused_with_a_reason` | The allowlist replaces the length cap | 0 | done |
-| 5 | `unknown_element_ref_is_an_error` | No `[200, 200]` fallback | 3 | |
-| 6 | `close_does_not_pattern_kill` | Closing "x" doesn't kill unrelated processes | 4 | |
-| 7 | `arithmetic_respects_precedence` | `10 + 5 * 2` → 20 | 2 | done |
-| 8 | `a_question_is_never_hijacked` | "explain how a calculator works" reaches the model | 2 | done |
-
-Tests 1, 2 and 4 live in `src-tauri/src/automation/mod.rs` as
-`mod phase0_regression`, inverted from the proof-of-concept code in Appendix A.
-Tests 3, 7 and 8 live in `src-tauri/src/intent/` — the deterministic part in
-`intent/decide.rs`, the arithmetic in `automation/math.rs`, and the live
-sweep against a real model in `src-tauri/tests/phase2_intent.rs`. The
-remaining tests are added as their phases land.
-
-**Plus new checks for the new work:**
-
-**Permissions**
-- Actions off → every desktop action refused, including multi-step plans.
-- Destructive action → asks first; confirming runs it once; confirming twice does nothing.
-- Never confirmed → nothing happens.
-- Blocked action → refused and logged.
-- Content from a web page or document → refused.
-
-**Voice**
-- Mic open, no wake word, someone talking → nothing happens.
-- Unclear sentence → asks, doesn't act.
-- Spoken destructive command → always confirms.
-- Typed vs spoken → same record apart from the source.
-
-**Per platform**
-- Windows: real window tree; typing `1+1` gives `1+1`; typing `$(whoami)` gives those
-  characters.
-- Linux/macOS: missing tool → honest error, not fake success.
-- Anywhere: two different desktops give two different snapshots.
-
-**How we'll test it:** every platform implements the same interface, so the same tests
-run headless in CI against a fake desktop, and on a real machine against the real
-thing. CI also gets a check that fails if `cmd /C`, `sh -c`, `pkill -f`, or a
-user-supplied string inside a shell command ever reappears in the code.
-
-**Existing gates must stay green:** formatting, clippy with `-D warnings`, 640 Rust
-tests, 147 JS tests, lint, IPC contract, frontend build, dependency audit.
-
 ---
 
-## 9. Decisions
+## 12. Phase 3 — Make Orion actually see
 
-### Confirmed by the product owner — 2026-09-21
+### 12.1 What was wrong
 
-| # | Decision | Outcome |
-|---|---|---|
-| **1** | **Wake word, or push-to-talk?** | **Push-to-talk first.** A wake word is a separate, later project. |
-| **2** | **Which platforms?** | **Windows and Linux first.** macOS is added only if it turns out to be straightforward; it is not promised. |
-| **3** | **Does a spoken destructive command need confirmation?** | **Yes — always**, from any source. |
-| **4** | **Are multi-step commands allowed?** | **Yes**, but every step is checked and approved separately. |
-| **5** | **Should desktop control have its own on/off switch?** | **Yes** — separate from "allow web search". |
-| **6** | **What's good enough?** | Right action ≥ 95% on a fixed command list, and **zero** wrong actions on ordinary sentences. |
+Phase 3 had two halves, and both halves were fabrication.
 
-### Additional capabilities added to the plan
+**The desktop.** The driver had a Windows branch that did not read the
+accessibility tree at all. It listed processes with a PowerShell script,
+gave every window the rectangle `[100 + i * 30, 100 + i * 30, 900, 600]`,
+and then invented the controls inside it — every Notepad got an
+`Edit / Document Text Area`, every Calculator got a
+`Text / Calculator Display`. On every other platform it returned a
+hardcoded three-window tree: Notepad, Calculator, File Explorer, at
+fixed positions.
 
-| # | Requirement | Where it lands | Notes |
-|---|---|---|---|
-| **A** | **"Open the browser and search for X" should work.** | Phase 2 (intent) + Phase 3 (a real browser) | Today the "browser" is an HTTP scrape that launches nothing, so there is no browser to open and no search box to type into. Both halves have to be built: a genuine browser process, and an intent that maps "open the browser and search for X" onto *launch browser* → *navigate to the search URL*. The search itself should go to a URL, not be typed into a page — no keystrokes, no screen scraping. |
-| **B** | **Semantic matching, not just keywords.** | Phase 2 | The embedding model is already in the tree (`rag/embed.rs`, `bge-small-en-v1.5`). Intent matching should use it, so "let me jot something down" resolves to the notes intent without a keyword rule. Embedding similarity decides *whether* something is a command; the model then fills in the slots. A confidence floor below which nothing happens is part of this. |
-| **C** | **Tool calling for capabilities.** | Phase 1 + Phase 2 | The model should be able to emit a structured tool call for a capability, the same way it will emit an `Intent`. That call goes through the permission check like every other action. This is the shape Phase 1's `ActionKind` machinery is already built for — the model produces a typed value, the broker decides. |
+Two consequences, both of them serious:
+
+* two different desktops produced **byte-identical** snapshots, so
+  nothing could tell them apart; and
+* an element reference that was not in the snapshot was clicked at
+  `[200, 200]` — a fixed point in the top-left of the screen. "Click the
+  thing I meant" became "click whatever was at that point".
+
+**The browser.** The "browser" was an HTTP fetch. Orion downloaded the
+page's HTML and looked for `<a>`, `<button>` and `<input>` in it. That
+meant it never ran the page, so it never saw the page a person sees;
+it could not act on anything, because there was no page to act on; and
+when it found fewer than three recognisable tags it **invented** a
+node — a "content" element built from the first 1,500 characters of an
+`<article>` or `<main>` element, and a description lifted out of a
+`<meta>` tag — and presented that to the model as the page.
+
+### 12.2 The interface
+
+There is now one interface, `automation::accessibility::Accessibility`,
+with one real implementation per platform:
+
+```rust
+pub trait Accessibility: Send + Sync {
+    fn snapshot(&self) -> BoxFuture<'_, Result<Tree>>;
+    fn act<'a>(&'a self, reference: &'a ElementRef, action: ElementAction)
+        -> BoxFuture<'a, Result<String>>;
+}
+```
+
+`Tree` is Orion's own element shape, so the formatting, the interactive
+list and the prompt text are written once and are the same on every
+platform. `ElementAction` is `Click`, `Focus`, `SetText` and
+`ReadText`.
+
+macOS is deferred, and the interface leaves room for it: the one thing
+that is missing is a backend, not a place to put one. Until there is
+one, the honest answer is an error saying Orion cannot see that desktop
+yet.
+
+### 12.3 What a reference is, and why it is not an index
+
+This is the part that needed measuring rather than reasoning.
+
+**An index is not an identity.** Measured against the real accessibility
+bus, asking for a child at index 9999 does *not* fail: it returns a
+plausible proxy that resolves to a real object. A reference built from
+indices would therefore have quietly become a click on the wrong
+control the moment the tree shifted — and the tree shifts whenever a
+window opens.
+
+**A platform handle is an identity, but building one proves nothing.**
+On Linux the element's identity is its AT-SPI object reference — the
+application's bus name and the object's path. On Windows it is the UI
+Automation runtime id. Both are stable for as long as the element
+exists.
+
+But building a D-Bus proxy for a reference is *lazy*. A reference to a
+path that does not exist builds without complaint; so does one naming a
+bus that does not exist. The proxy has to be **used** before it means
+anything.
+
+So a reference carries the platform's handle *and* a signature — the
+role and the name the element had when the reference was handed out —
+and resolution ends in a use: the element's role and name are read back
+and compared. A reference to an element that is gone, or to one that is
+now something else, is an error.
+
+There is no coordinate fallback anywhere in the module.
+
+### 12.4 Linux: AT-SPI2, in pure Rust
+
+The `atspi` crate speaks AT-SPI2 directly, over `zbus`. It was chosen
+over the C bindings (`libatspi` + `gobject`) for three reasons: the
+binary grows no new native dependency, the build needs no C toolchain
+or sysroot, and it does not require the AT-SPI library version on the
+user's machine to match the one it was built against — which is the
+usual way a D-Bus accessibility client breaks on a real Linux desktop.
+
+The tree is walked **iteratively**. A recursive walk over an
+accessibility tree needs boxing to compile inside an async function; a
+work queue needs neither, and it cannot overflow the stack on a
+pathological tree.
+
+### 12.5 Windows: UI Automation
+
+The Windows branch reads the real tree through `IUIAutomation`:
+`CurrentControlType`, `CurrentName`, `CurrentClassName`,
+`CurrentBoundingRectangle`, `CurrentIsEnabled`,
+`CurrentHasKeyboardFocus`, and the element's runtime id.
+
+Two things about it are worth recording.
+
+**It is type-checked, not just written.** The whole Orion crate cannot
+be cross-checked for Windows here — `rusqlite` compiles SQLite from C
+and there is no Windows C toolchain — so the backend is checked through
+a harness that carries the same module with the same module paths:
+
+```
+scripts/check-windows-backend.sh
+```
+
+**The COM apartment is entered and left per call.** COM objects are
+apartment-bound, so the whole Windows action is written as one
+*synchronous* function (`act_now`) and the async wrapper just calls it.
+That way the COM pointers never have to be `Send`, which they are not
+and must not be.
+
+### 12.6 The browser becomes a browser
+
+`browser::cdp` is a Chrome DevTools Protocol client, and
+`browser::driver` starts a real Chromium or Edge process:
+
+* `--remote-debugging-port=0`, and the port the browser chose is read
+  out of `DevToolsActivePort` in the profile directory — guessing a
+  port and hoping it is free is how a second Orion breaks the first;
+* `--user-data-dir` pointing at Orion's own directory, so the user's
+  cookies, passwords and history are never opened;
+* `Page.navigate`, then `Accessibility.getFullAXTree`, which is the
+  tree a screen reader would read;
+* actions are real: `DOM.getBoxModel` for the position, then
+  `Input.dispatchMouseEvent` to press, and `DOM.focus` plus
+  `Input.insertText` to type.
+
+Two new capabilities came with it — `BrowserClick` and `BrowserType` —
+because a browser you can only read is still not a browser. They are
+tiered `T2Destructive` and they confirm like every other destructive
+step.
+
+The HTTP scraper, the tag-matching parser and the synthesised-page
+fallback are gone.
+
+### 12.7 The application layer
+
+The platform could be seen and acted on, but the *application* did not
+use it yet. There was no `browser_click` command at all; the browser
+panel opened on a page of canned Yahoo Finance text with a made-up
+share price on it; and the desktop panel listed window titles but could
+not press anything it listed.
+
+Four things changed.
+
+**The commands exist.** `browser_click` and `browser_type` are Tauri
+commands now, priced by the broker and confirmed like every other
+destructive step. `desktop_click` takes an element reference, and the
+panel passes one — with no coordinates at all.
+
+**The command list is reachable from outside the binary.** It used to
+live inline in `run()`, where nothing but the binary could see it, so
+the tests exercised the managers directly and a command that was never
+registered could not be caught. It is now `app_invoke_handler()`, and it
+is generic over the runtime — which meant the commands that take an
+application handle had to become generic too, because a handler built
+for Wry cannot be built for the mock runtime the tests use.
+
+**The panels show only what was observed.** The browser panel starts
+empty and says so; it fills in when the backend reports a real page.
+The desktop panel lists the controls the accessibility tree named, and
+presses them by reference.
+
+**The user is never shown an internal handle.** A reference such as
+`e12` or `@d3` is Orion's own. The confirmation prompt names the
+element by its accessible label, and the browser panel strips the
+reference markers out of the page text it renders.
+
+The evidence is `scripts/verify-phase3-app.sh`: it drives the real
+command list — through Tauri's own IPC, the broker, the confirmation
+ticket and the executor — against a real Chromium and a real desktop,
+and then starts the real application binary and checks that it loads
+the real frontend.
+
+### 12.8 What was measured
+
+The evidence is in `docs/PHASE-3-VERIFICATION.md`. The short version:
+
+* `scripts/verify-phase3.sh` starts **two entirely separate desktops**
+  — two X servers, two D-Bus sessions, two accessibility buses — and
+  runs the live test against each. The two snapshots differ.
+* `scripts/verify-phase3-browser.sh` drives a real Chromium over the
+  DevTools Protocol, presses a button by reference, and checks that
+  the page's own JavaScript ran. A scraper cannot pass that.
+* `scripts/check-windows-backend.sh` compiles the Windows backend for
+  `x86_64-pc-windows-msvc`.
+* `scripts/verify-phase3-app.sh` drives the *application* — the real
+  command list, through Tauri's own IPC — against a real Chromium and a
+  real desktop, and then starts the real application binary against the
+  real frontend.
+
+### 12.9 What was *not* proven
+
+* **Windows was not run.** There is no Windows machine here. The
+  backend type-checks for the Windows target and is written against the
+  documented UIA API, but no UIA call has been executed.
+* **macOS was not started.** The interface leaves room for it; the
+  backend does not exist.
+* **The browser was driven on a local page**, not on the open web.
 
 ---
-
-## 10. Platform commitment
-
-The platform decision (**Windows and Linux first**) changes what the tree looks like in
-Phase 3. Rather than three half-implementations, the plan is:
-
-| Platform | Phase 3 scope | Backend |
-|---|---|---|
-| **Windows** | Full — real tree, real geometry, real actions | UI Automation (UI Automation clients) |
-| **Linux** | Full — real tree via AT-SPI; synthetic input via `xdotool`, which becomes a **declared, detected** dependency | AT-SPI over `zbus` |
-| **macOS** | **Deferred.** The backend trait exists, so it can be added without touching the rest. Until then Orion reports honestly that it cannot see the screen on macOS. | AX API (later) |
-
-"Deferred" is the honest word, not "supported". The macOS branch of the current driver
-is a copy of the Linux one and calls `xdotool`, which cannot exist on macOS — so it
-never worked and nothing is lost by not pretending otherwise.
-
 
 ---
 
