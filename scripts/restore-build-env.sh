@@ -93,3 +93,9 @@ echo
 echo "Build environment restored."
 echo "  source scripts/rust-env.sh"
 echo "  source scripts/sysroot-env.sh"
+
+# The git remote goes in the same breath. `.git/config` is a credential
+# path, so the workspace snapshot drops it; without this the repository
+# comes back from a reset with no memory of where to push to.
+echo
+"$ROOT/scripts/restore-git-remote.sh" || true

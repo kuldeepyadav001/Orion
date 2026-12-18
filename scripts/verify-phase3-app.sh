@@ -136,9 +136,15 @@ echo
 echo "=== the real application ==="
 
 # The frontend dev server: the application loads its webview from here.
-npm run dev >"$WORK/vite.log" 2>&1 &
-APP_PIDS+=($!)
-sleep 8
+# A second one cannot bind the same port, so an existing server is
+# reused rather than fought with.
+if curl -sSf -o /dev/null --max-time 4 http://localhost:1420/ 2>/dev/null; then
+  echo "    reusing the frontend dev server already on port 1420"
+else
+  npm run dev >"$WORK/vite.log" 2>&1 &
+  APP_PIDS+=($!)
+  sleep 8
+fi
 
 if ! curl -sSf -o /dev/null http://localhost:1420/; then
   echo "RESULT: FAILED — the frontend dev server did not come up"
@@ -192,8 +198,21 @@ echo "    the application is running"
 # Starting is not the same as loading. The webview's contents are
 # exposed through the platform's own accessibility API, so the tree can
 # be read and checked for the text that only the real frontend has.
-if /usr/bin/python3 "$ORION_ROOT/scripts/read-app-tree.py" "Orion" "Send message" \
-     >"$WORK/app-tree.txt" 2>"$WORK/app-tree.err"; then
+#
+# The tree is polled rather than read once: the webview fetches the
+# page, renders it, and only then exposes it, and on a loaded machine
+# that takes longer than the application's own start-up.
+TREE_OK=0
+for _ in $(seq 1 30); do
+  if /usr/bin/python3 "$ORION_ROOT/scripts/read-app-tree.py" "Orion" "Send message" \
+       >"$WORK/app-tree.txt" 2>"$WORK/app-tree.err"; then
+    TREE_OK=1
+    break
+  fi
+  sleep 2
+done
+
+if [ "$TREE_OK" -eq 1 ]; then
   echo "    the application loaded the real frontend"
   head -12 "$WORK/app-tree.txt" | sed 's/^/      /'
 else
